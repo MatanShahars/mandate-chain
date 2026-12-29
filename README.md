@@ -1300,6 +1300,19 @@ surface as `BadSignature` / `BrokenChain` at call time. See
 `examples/guard_demo.py` for the complete version, including a denied
 unlisted action.
 
+## Examples
+
+Runnable examples, each printing `PASS`/`FAIL` per check and exiting
+non-zero on failure (run from the repo root with
+`PYTHONPATH=. python3 examples/<name>.py`):
+
+- `examples/support_agent.py` — narrowed delegation to a sub-agent, then rollback.
+- `examples/guard_demo.py` — discovery, draft review, guarded run, and rollback.
+- `examples/sqlite_demo.py` — durable SQLite ledger: append, close, reopen, verify.
+- `examples/async_demo.py` — async refund via `Guard.call_async`, mixed sync/async steps, `rollback_async`.
+- `examples/revocation_demo.py` — `SqliteRevocationStore`: revoke mid-run, next call denied with `RevokedMandate`.
+- `examples/mcp_demo.py` — MCP `tools/list` → draft → issue, gated `McpGuard.call`, over-cap denied.
+
 ## Guarantees and Limitations
 
 ### Guarantees
