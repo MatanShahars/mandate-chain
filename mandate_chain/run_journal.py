@@ -27,13 +27,14 @@ data. Rollback resolves each journaled action name against the live
 ``Registry`` of the (possibly new) ``Executor``; a run can only be
 rolled back after its specs have been re-registered.
 """
+
 from __future__ import annotations
 
 import json
 import os
 import sqlite3
 from dataclasses import dataclass
-
+from types import TracebackType
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_steps (
@@ -49,13 +50,15 @@ CREATE TABLE IF NOT EXISTS run_steps (
 """
 
 
-def _dumps(value) -> str:
+def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, default=str)
 
 
-def _row_to_step(row: sqlite3.Row) -> "RunStep":
+def _row_to_step(row: sqlite3.Row) -> RunStep:
     return RunStep(
-        run_id=row["run_id"], seq=row["seq"], action=row["action"],
+        run_id=row["run_id"],
+        seq=row["seq"],
+        action=row["action"],
         resource=row["resource"],
         before_value=json.loads(row["before_value"]),
         after_value=json.loads(row["after_value"]),
@@ -90,7 +93,9 @@ class SqliteRunJournal:
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, exist_ok=True)
         # Autocommit mode: transactions are explicit (BEGIN IMMEDIATE).
-        self._conn = sqlite3.connect(path, isolation_level=None)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            path, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
@@ -102,31 +107,49 @@ class SqliteRunJournal:
             raise ValueError("SqliteRunJournal is closed")
         return self._conn
 
-    def record(self, run_id: str, action: str, resource: str,
-               before, after, result) -> RunStep:
+    def record(
+        self,
+        run_id: str,
+        action: str,
+        resource: str,
+        before: object,
+        after: object,
+        result: object,
+    ) -> RunStep:
         """Persist one completed step; returns the stored ``RunStep``."""
         conn = self._require_open()
         conn.execute("BEGIN IMMEDIATE")
         try:
             row = conn.execute(
-                "SELECT COALESCE(MAX(seq), -1) + 1 FROM run_steps "
-                "WHERE run_id = ?",
+                "SELECT COALESCE(MAX(seq), -1) + 1 FROM run_steps WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
+            if row is None:  # pragma: no cover - aggregate always returns a row
+                raise RuntimeError("run_steps seq lookup returned no row")
             seq = row[0]
             conn.execute(
                 "INSERT INTO run_steps "
                 "(run_id, seq, action, resource, before_value, "
                 "after_value, result) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (run_id, seq, action, resource,
-                 _dumps(before), _dumps(after), _dumps(result)),
+                (
+                    run_id,
+                    seq,
+                    action,
+                    resource,
+                    _dumps(before),
+                    _dumps(after),
+                    _dumps(result),
+                ),
             )
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
             raise
         return RunStep(
-            run_id=run_id, seq=seq, action=action, resource=resource,
+            run_id=run_id,
+            seq=seq,
+            action=action,
+            resource=resource,
             before_value=json.loads(_dumps(before)),
             after_value=json.loads(_dumps(after)),
             result=json.loads(_dumps(result)),
@@ -159,9 +182,14 @@ class SqliteRunJournal:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "SqliteRunJournal":
+    def __enter__(self) -> SqliteRunJournal:
         self._require_open()
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()

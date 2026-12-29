@@ -31,6 +31,7 @@ Issues = "https://github.com/MatanShahars/mandate-chain/issues"
 
 [project.optional-dependencies]
 ed25519 = ["cryptography>=42"]
+dev = ["ruff", "mypy"]
 
 [project.scripts]
 mandate-chain = "mandate_chain.cli:main"
@@ -40,3 +41,31 @@ include = ["mandate_chain*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mandate_chain.__version__"}
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mandate_chain"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["mandate_chain", "mandate_chain.*"]
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["tests", "tests.*"]
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = ["cryptography", "cryptography.*"]
+follow_imports = "skip"
+ignore_missing_imports = true

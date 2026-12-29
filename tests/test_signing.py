@@ -24,19 +24,33 @@ CRYPTO_AVAILABLE = importlib.util.find_spec("cryptography") is not None
 
 
 def _root(**kw):
-    base = dict(key=ALICE, issuer="alice", subject="orchestrator",
-                intent="resolve ticket", actions=["read", "refund"],
-                resources=["customer:1"], scopes=["support"],
-                max_amount=100.0, ttl=3600, max_depth=2,
-                allow_redelegation=True)
+    base = dict(
+        key=ALICE,
+        issuer="alice",
+        subject="orchestrator",
+        intent="resolve ticket",
+        actions=["read", "refund"],
+        resources=["customer:1"],
+        scopes=["support"],
+        max_amount=100.0,
+        ttl=3600,
+        max_depth=2,
+        allow_redelegation=True,
+    )
     base.update(kw)
     return issue(**base)
 
 
 def _child(parent, **kw):
-    base = dict(key=ORCH, subject="support-agent", intent="refund customer 1",
-                actions=["refund"], resources=["customer:1"],
-                scopes=["support"], max_amount=50.0)
+    base = dict(
+        key=ORCH,
+        subject="support-agent",
+        intent="refund customer 1",
+        actions=["refund"],
+        resources=["customer:1"],
+        scopes=["support"],
+        max_amount=50.0,
+    )
     base.update(kw)
     return delegate(parent, **base)
 
@@ -82,8 +96,7 @@ class SignerIntegrationTests(unittest.TestCase):
         c = _child(r)
         leaf = verify_chain(
             [r, c],
-            verifiers={"alice": HmacSigner(ALICE),
-                       "orchestrator": HmacSigner(ORCH)},
+            verifiers={"alice": HmacSigner(ALICE), "orchestrator": HmacSigner(ORCH)},
         )
         self.assertIs(leaf, c)
 
@@ -92,8 +105,7 @@ class SignerIntegrationTests(unittest.TestCase):
         c = _child(r)
         leaf = verify_chain(
             [r, c],
-            keys={"alice": HmacSigner(ALICE),
-                  "orchestrator": HmacSigner(ORCH)},
+            keys={"alice": HmacSigner(ALICE), "orchestrator": HmacSigner(ORCH)},
         )
         self.assertIs(leaf, c)
 
@@ -113,15 +125,21 @@ class SignerIntegrationTests(unittest.TestCase):
         with self.assertRaises(BadSignature):
             verify_chain(
                 [r, bad],
-                verifiers={"alice": HmacSigner(ALICE),
-                           "orchestrator": HmacSigner(ORCH)},
+                verifiers={
+                    "alice": HmacSigner(ALICE),
+                    "orchestrator": HmacSigner(ORCH),
+                },
             )
-        flipped = type(c)(**{**c.__dict__,
-                             "signature": ("0" if c.signature[0] != "0" else "1")
-                                          + c.signature[1:]})
+        flipped = type(c)(
+            **{
+                **c.__dict__,
+                "signature": ("0" if c.signature[0] != "0" else "1") + c.signature[1:],
+            }
+        )
         with self.assertRaises(BadSignature):
-            verify_chain([r, flipped], keys={"alice": ALICE,
-                                             "orchestrator": HmacSigner(ORCH)})
+            verify_chain(
+                [r, flipped], keys={"alice": ALICE, "orchestrator": HmacSigner(ORCH)}
+            )
 
     def test_missing_issuer_with_signer_objects(self):
         with self.assertRaises(BadSignature):
@@ -160,9 +178,9 @@ class Ed25519Tests(unittest.TestCase):
         )
         from cryptography.hazmat.primitives.serialization import (
             Encoding,
+            NoEncryption,
             PrivateFormat,
             PublicFormat,
-            NoEncryption,
         )
 
         private = Ed25519PrivateKey.generate()
@@ -197,44 +215,52 @@ class Ed25519Tests(unittest.TestCase):
         c = _child(r, key=None, signer=Ed25519Signer(orch_priv))
         leaf = verify_chain(
             [r, c],
-            verifiers={"alice": Ed25519Verifier(alice_pub),
-                       "orchestrator": Ed25519Verifier(orch_pub)},
+            verifiers={
+                "alice": Ed25519Verifier(alice_pub),
+                "orchestrator": Ed25519Verifier(orch_pub),
+            },
         )
         self.assertIs(leaf, c)
         # Verifier objects inside keys= work too.
         self.assertIs(
-            verify_chain([r, c],
-                         keys={"alice": Ed25519Verifier(alice_pub),
-                               "orchestrator": Ed25519Verifier(orch_pub)}),
+            verify_chain(
+                [r, c],
+                keys={
+                    "alice": Ed25519Verifier(alice_pub),
+                    "orchestrator": Ed25519Verifier(orch_pub),
+                },
+            ),
             c,
         )
 
     def test_public_id_derived_from_public_key(self):
         priv_pem, pub_pem = self._keypair_pems()
-        self.assertEqual(Ed25519Signer(priv_pem).public_id,
-                         Ed25519Verifier(pub_pem).public_id)
         self.assertEqual(
-            Ed25519Signer(priv_pem, public_id="alice").public_id, "alice")
+            Ed25519Signer(priv_pem).public_id, Ed25519Verifier(pub_pem).public_id
+        )
+        self.assertEqual(Ed25519Signer(priv_pem, public_id="alice").public_id, "alice")
 
     def test_bad_pem_rejected(self):
         with self.assertRaises(MandateError):
-            Ed25519Signer(b"-----BEGIN PRIVATE KEY-----\nbogus\n-----END PRIVATE KEY-----\n")
+            Ed25519Signer(
+                b"-----BEGIN PRIVATE KEY-----\nbogus\n-----END PRIVATE KEY-----\n"
+            )
         with self.assertRaises(MandateError):
-            Ed25519Verifier(b"-----BEGIN PUBLIC KEY-----\nbogus\n-----END PUBLIC KEY-----\n")
+            Ed25519Verifier(
+                b"-----BEGIN PUBLIC KEY-----\nbogus\n-----END PUBLIC KEY-----\n"
+            )
 
     def test_non_ed25519_key_rejected(self):
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives.serialization import (
             Encoding,
+            NoEncryption,
             PrivateFormat,
             PublicFormat,
-            NoEncryption,
         )
 
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        priv_pem = key.private_bytes(
-            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
-        )
+        priv_pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
         pub_pem = key.public_key().public_bytes(
             Encoding.PEM, PublicFormat.SubjectPublicKeyInfo
         )
@@ -251,9 +277,13 @@ class UnavailableTests(unittest.TestCase):
             side_effect=ImportError("No module named 'cryptography'"),
         ):
             with self.assertRaises(CryptographyUnavailable):
-                Ed25519Signer(b"-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n")
+                Ed25519Signer(
+                    b"-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n"
+                )
             with self.assertRaises(CryptographyUnavailable):
-                Ed25519Verifier(b"-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n")
+                Ed25519Verifier(
+                    b"-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n"
+                )
 
 
 if __name__ == "__main__":

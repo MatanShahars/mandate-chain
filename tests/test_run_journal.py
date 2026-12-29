@@ -5,8 +5,16 @@ from datetime import datetime
 from decimal import Decimal
 
 from mandate_chain import (
-    ActionSpec, CompensationError, Executor, IrreversibleHold, Registry,
-    Reversibility, RunStep, SqliteLedger, SqliteRunJournal, issue,
+    ActionSpec,
+    CompensationError,
+    Executor,
+    IrreversibleHold,
+    Registry,
+    Reversibility,
+    RunStep,
+    SqliteLedger,
+    SqliteRunJournal,
+    issue,
 )
 
 ALICE = b"alice-key"
@@ -14,29 +22,52 @@ KEYS = {"alice": ALICE}
 
 
 def root_chain():
-    return [issue(key=ALICE, issuer="alice", subject="orchestrator",
-                  intent="resolve ticket", actions=["read_ticket", "refund",
-                                                     "send", "explode"],
-                  resources=["ticket:1", "customer:1"], scopes=["support"],
-                  max_amount=100.0, ttl=3600)]
+    return [
+        issue(
+            key=ALICE,
+            issuer="alice",
+            subject="orchestrator",
+            intent="resolve ticket",
+            actions=["read_ticket", "refund", "send", "explode"],
+            resources=["ticket:1", "customer:1"],
+            scopes=["support"],
+            max_amount=100.0,
+            ttl=3600,
+        )
+    ]
 
 
 def register_specs(reg):
-    reg.register(ActionSpec(
-        "refund", Reversibility.COMPENSABLE,
-        lambda c: c["customer:1"].__setitem__(
-            "balance", c["customer:1"]["balance"] + 25.0) or 25.0,
-        lambda c, amt: c["customer:1"].__setitem__(
-            "balance", c["customer:1"]["balance"] - amt),
-    ))
-    reg.register(ActionSpec(
-        "read_ticket", Reversibility.REVERSIBLE,
-        lambda c: c["ticket:1"].__setitem__("viewed", True) or c["ticket:1"],
-        lambda c, result: c["ticket:1"].pop("viewed", None),
-    ))
-    reg.register(ActionSpec(
-        "send", Reversibility.IRREVERSIBLE,
-        lambda c: c.__setitem__("sent", True) or True))
+    reg.register(
+        ActionSpec(
+            "refund",
+            Reversibility.COMPENSABLE,
+            lambda c: (
+                c["customer:1"].__setitem__(
+                    "balance", c["customer:1"]["balance"] + 25.0
+                )
+                or 25.0
+            ),
+            lambda c, amt: c["customer:1"].__setitem__(
+                "balance", c["customer:1"]["balance"] - amt
+            ),
+        )
+    )
+    reg.register(
+        ActionSpec(
+            "read_ticket",
+            Reversibility.REVERSIBLE,
+            lambda c: c["ticket:1"].__setitem__("viewed", True) or c["ticket:1"],
+            lambda c, result: c["ticket:1"].pop("viewed", None),
+        )
+    )
+    reg.register(
+        ActionSpec(
+            "send",
+            Reversibility.IRREVERSIBLE,
+            lambda c: c.__setitem__("sent", True) or True,
+        )
+    )
     return reg
 
 
@@ -52,13 +83,20 @@ class SqliteRunJournalTests(unittest.TestCase):
     def test_record_and_steps_order_and_seq(self):
         journal = self._open()
         self.addCleanup(journal.close)
-        journal.record("a", "refund", "customer:1",
-                       {"balance": 0.0}, {"balance": 25.0}, 25.0)
-        journal.record("b", "refund", "customer:1",
-                       {"balance": 0.0}, {"balance": 25.0}, 25.0)
-        journal.record("a", "read_ticket", "ticket:1",
-                       {"status": "open"}, {"status": "open", "viewed": True},
-                       {"status": "open", "viewed": True})
+        journal.record(
+            "a", "refund", "customer:1", {"balance": 0.0}, {"balance": 25.0}, 25.0
+        )
+        journal.record(
+            "b", "refund", "customer:1", {"balance": 0.0}, {"balance": 25.0}, 25.0
+        )
+        journal.record(
+            "a",
+            "read_ticket",
+            "ticket:1",
+            {"status": "open"},
+            {"status": "open", "viewed": True},
+            {"status": "open", "viewed": True},
+        )
         steps_a = journal.steps("a")
         self.assertEqual([s.seq for s in steps_a], [0, 1])
         self.assertEqual([s.action for s in steps_a], ["refund", "read_ticket"])
@@ -72,12 +110,21 @@ class SqliteRunJournalTests(unittest.TestCase):
     def test_record_returns_run_step(self):
         journal = self._open()
         self.addCleanup(journal.close)
-        step = journal.record("r1", "refund", "customer:1",
-                              {"balance": 0.0}, {"balance": 25.0}, 25.0)
-        self.assertEqual(step, RunStep(
-            run_id="r1", seq=0, action="refund", resource="customer:1",
-            before_value={"balance": 0.0}, after_value={"balance": 25.0},
-            result=25.0))
+        step = journal.record(
+            "r1", "refund", "customer:1", {"balance": 0.0}, {"balance": 25.0}, 25.0
+        )
+        self.assertEqual(
+            step,
+            RunStep(
+                run_id="r1",
+                seq=0,
+                action="refund",
+                resource="customer:1",
+                before_value={"balance": 0.0},
+                after_value={"balance": 25.0},
+                result=25.0,
+            ),
+        )
         self.assertEqual(step, journal.steps("r1")[0])
 
     def test_reopen_preserves_steps_and_seq_continues(self):
@@ -106,7 +153,8 @@ class SqliteRunJournalTests(unittest.TestCase):
         journal.drop("no-such-run")  # idempotent
         # Re-recording a dropped run restarts seq at 0.
         self.assertEqual(
-            journal.record("a", "refund", "customer:1", 0.0, 25.0, 25.0).seq, 0)
+            journal.record("a", "refund", "customer:1", 0.0, 25.0, 25.0).seq, 0
+        )
 
     def test_steps_unknown_run_is_empty(self):
         journal = self._open()
@@ -117,8 +165,7 @@ class SqliteRunJournalTests(unittest.TestCase):
         journal = self._open()
         self.addCleanup(journal.close)
         when = datetime(2026, 1, 2, 3, 4, 5)
-        journal.record("r1", "refund", "customer:1",
-                       (0, 0), Decimal("25.00"), when)
+        journal.record("r1", "refund", "customer:1", (0, 0), Decimal("25.00"), when)
         (step,) = journal.steps("r1")
         self.assertEqual(step.before_value, [0, 0])  # tuple -> list
         self.assertEqual(step.after_value, "25.00")  # Decimal via str()
@@ -164,8 +211,7 @@ class RunJournalExecutorTests(unittest.TestCase):
         self.addCleanup(self.journal.close)
         self.reg = register_specs(Registry())
         self.ex = Executor(self.reg, self.ledger, run_journal=self.journal)
-        self.ctx = {"customer:1": {"balance": 0.0},
-                    "ticket:1": {"status": "open"}}
+        self.ctx = {"customer:1": {"balance": 0.0}, "ticket:1": {"status": "open"}}
 
     def _restart(self):
         """Close the current ledger/journal; return fresh instances and a
@@ -180,17 +226,24 @@ class RunJournalExecutorTests(unittest.TestCase):
         return ex, ledger, journal
 
     def _refund(self, ex, run_id):
-        return ex.execute(run_id=run_id, chain=root_chain(), keys=KEYS,
-                          action="refund", resource="customer:1",
-                          ctx=self.ctx, amount=25.0)
+        return ex.execute(
+            run_id=run_id,
+            chain=root_chain(),
+            keys=KEYS,
+            action="refund",
+            resource="customer:1",
+            ctx=self.ctx,
+            amount=25.0,
+        )
 
     def test_execute_with_journal_persists_and_runs_stays_empty(self):
         self.assertEqual(self._refund(self.ex, "r1"), 25.0)
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
         self.assertEqual(self.ex._runs, {})
         (step,) = self.journal.steps("r1")
-        self.assertEqual((step.seq, step.action, step.resource),
-                         (0, "refund", "customer:1"))
+        self.assertEqual(
+            (step.seq, step.action, step.resource), (0, "refund", "customer:1")
+        )
         self.assertEqual(step.before_value, {"balance": 0.0})
         self.assertEqual(step.after_value, {"balance": 25.0})
         self.assertEqual(step.result, 25.0)
@@ -205,12 +258,19 @@ class RunJournalExecutorTests(unittest.TestCase):
         self.assertTrue(ledger.verify())
 
     def test_multi_step_reverse_order_across_restart(self):
-        self.ex.execute(run_id="r1", chain=root_chain(), keys=KEYS,
-                        action="read_ticket", resource="ticket:1", ctx=self.ctx)
+        self.ex.execute(
+            run_id="r1",
+            chain=root_chain(),
+            keys=KEYS,
+            action="read_ticket",
+            resource="ticket:1",
+            ctx=self.ctx,
+        )
         self._refund(self.ex, "r1")
         ex, ledger, journal = self._restart()
-        self.assertEqual(ex.rollback("r1", ctx=self.ctx, keys=KEYS),
-                         ["refund", "read_ticket"])
+        self.assertEqual(
+            ex.rollback("r1", ctx=self.ctx, keys=KEYS), ["refund", "read_ticket"]
+        )
         self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
         self.assertNotIn("viewed", self.ctx["ticket:1"])
         self.assertEqual(journal.steps("r1"), [])
@@ -220,13 +280,19 @@ class RunJournalExecutorTests(unittest.TestCase):
         def boom(c):
             raise RuntimeError("provider down")
 
-        self.reg.register(ActionSpec("explode", Reversibility.COMPENSABLE,
-                                     boom, lambda c, r: None))
+        self.reg.register(
+            ActionSpec("explode", Reversibility.COMPENSABLE, boom, lambda c, r: None)
+        )
         self._refund(self.ex, "r5")
         with self.assertRaises(RuntimeError):
-            self.ex.execute(run_id="r5", chain=root_chain(), keys=KEYS,
-                            action="explode", resource="customer:1",
-                            ctx=self.ctx)
+            self.ex.execute(
+                run_id="r5",
+                chain=root_chain(),
+                keys=KEYS,
+                action="explode",
+                resource="customer:1",
+                ctx=self.ctx,
+            )
         self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
         self.assertEqual(self.journal.steps("r5"), [])
         self.assertTrue(self.ledger.verify())
@@ -246,11 +312,19 @@ class RunJournalExecutorTests(unittest.TestCase):
         def bad_comp(c, amt):
             raise ValueError("refund reversal failed")
 
-        self.reg.register(ActionSpec(
-            "refund", Reversibility.COMPENSABLE,
-            lambda c: c["customer:1"].__setitem__(
-                "balance", c["customer:1"]["balance"] + 25.0) or 25.0,
-            bad_comp))
+        self.reg.register(
+            ActionSpec(
+                "refund",
+                Reversibility.COMPENSABLE,
+                lambda c: (
+                    c["customer:1"].__setitem__(
+                        "balance", c["customer:1"]["balance"] + 25.0
+                    )
+                    or 25.0
+                ),
+                bad_comp,
+            )
+        )
         self._refund(self.ex, "r8")
         with self.assertRaises(CompensationError):
             self.ex.rollback("r8", ctx=self.ctx, keys=KEYS)
@@ -258,9 +332,15 @@ class RunJournalExecutorTests(unittest.TestCase):
         self.assertTrue(self.ledger.verify())
 
     def test_irreversible_confirmed_rollback_skips_via_journal(self):
-        self.ex.execute(run_id="r3", chain=root_chain(), keys=KEYS,
-                        action="send", resource="ticket:1", ctx=self.ctx,
-                        confirm=True)
+        self.ex.execute(
+            run_id="r3",
+            chain=root_chain(),
+            keys=KEYS,
+            action="send",
+            resource="ticket:1",
+            ctx=self.ctx,
+            confirm=True,
+        )
         self.assertTrue(self.ctx["sent"])
         ex, ledger, journal = self._restart()
         self.assertEqual(ex.rollback("r3", ctx=self.ctx, keys=KEYS), [])
@@ -269,8 +349,14 @@ class RunJournalExecutorTests(unittest.TestCase):
 
     def test_held_irreversible_not_journaled(self):
         with self.assertRaises(IrreversibleHold):
-            self.ex.execute(run_id="r2", chain=root_chain(), keys=KEYS,
-                            action="send", resource="ticket:1", ctx=self.ctx)
+            self.ex.execute(
+                run_id="r2",
+                chain=root_chain(),
+                keys=KEYS,
+                action="send",
+                resource="ticket:1",
+                ctx=self.ctx,
+            )
         self.assertNotIn("sent", self.ctx)
         self.assertEqual(self.journal.steps("r2"), [])
 

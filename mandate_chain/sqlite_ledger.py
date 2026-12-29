@@ -11,6 +11,7 @@ JSON, same sha256), so a receipt migrated between backends verifies.
 Single-writer: one connection per instance, ``BEGIN IMMEDIATE`` for
 appends. Not thread-safe — use one instance per thread/process.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -19,13 +20,23 @@ import os
 import sqlite3
 import time
 from dataclasses import asdict
-from typing import Optional
+from types import TracebackType
 
 from .ledger import Receipt
 
 _COLUMNS = (
-    "seq", "run_id", "mandate_id", "action", "resource", "amount",
-    "before_hash", "after_hash", "result", "prev_hash", "ts", "hash",
+    "seq",
+    "run_id",
+    "mandate_id",
+    "action",
+    "resource",
+    "amount",
+    "before_hash",
+    "after_hash",
+    "result",
+    "prev_hash",
+    "ts",
+    "hash",
 )
 
 _SCHEMA = """
@@ -50,17 +61,24 @@ CREATE INDEX IF NOT EXISTS idx_receipts_run_id ON receipts (run_id);
 def _receipt_hash(r: Receipt) -> str:
     """Hash a receipt exactly as ``Ledger.append``/``verify`` do."""
     payload = json.dumps(
-        {k: v for k, v in asdict(r).items() if k != "hash"},
-        sort_keys=True, default=str).encode()
+        {k: v for k, v in asdict(r).items() if k != "hash"}, sort_keys=True, default=str
+    ).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
 def _row_to_receipt(row: sqlite3.Row) -> Receipt:
     return Receipt(
-        seq=row["seq"], run_id=row["run_id"], mandate_id=row["mandate_id"],
-        action=row["action"], resource=row["resource"], amount=row["amount"],
-        before_hash=row["before_hash"], after_hash=row["after_hash"],
-        result=row["result"], prev_hash=row["prev_hash"], ts=row["ts"],
+        seq=row["seq"],
+        run_id=row["run_id"],
+        mandate_id=row["mandate_id"],
+        action=row["action"],
+        resource=row["resource"],
+        amount=row["amount"],
+        before_hash=row["before_hash"],
+        after_hash=row["after_hash"],
+        result=row["result"],
+        prev_hash=row["prev_hash"],
+        ts=row["ts"],
         hash=row["hash"],
     )
 
@@ -74,7 +92,9 @@ class SqliteLedger:
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, exist_ok=True)
         # Autocommit mode: transactions are explicit (BEGIN IMMEDIATE).
-        self._conn = sqlite3.connect(path, isolation_level=None)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            path, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
@@ -96,9 +116,18 @@ class SqliteLedger:
             raise ValueError("SqliteLedger is closed")
         return self._conn
 
-    def append(self, *, run_id: str, mandate_id: str, action: str,
-               resource: str, amount: Optional[float], before_hash: str,
-               after_hash: str, result: str) -> Receipt:
+    def append(
+        self,
+        *,
+        run_id: str,
+        mandate_id: str,
+        action: str,
+        resource: str,
+        amount: float | None,
+        before_hash: str,
+        after_hash: str,
+        result: str,
+    ) -> Receipt:
         conn = self._require_open()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -110,10 +139,17 @@ class SqliteLedger:
             seq = row["seq"] + 1 if row is not None else 0
             prev_hash = row["hash"] if row is not None else "0" * 64
             r = Receipt(
-                seq=seq, run_id=run_id, mandate_id=mandate_id,
-                action=action, resource=resource, amount=amount,
-                before_hash=before_hash, after_hash=after_hash,
-                result=result, prev_hash=prev_hash, ts=time.time(),
+                seq=seq,
+                run_id=run_id,
+                mandate_id=mandate_id,
+                action=action,
+                resource=resource,
+                amount=amount,
+                before_hash=before_hash,
+                after_hash=after_hash,
+                result=result,
+                prev_hash=prev_hash,
+                ts=time.time(),
             )
             r = Receipt(**{**asdict(r), "hash": _receipt_hash(r)})
             conn.execute(
@@ -166,9 +202,14 @@ class SqliteLedger:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "SqliteLedger":
+    def __enter__(self) -> SqliteLedger:
         self._require_open()
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()

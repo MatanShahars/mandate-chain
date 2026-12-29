@@ -14,11 +14,13 @@ A human reviews and edits it, then converts it with
 
 Pure Python standard library. No framework dependencies.
 """
+
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Protocol, cast
 
 
 @dataclass(frozen=True)
@@ -27,7 +29,7 @@ class ToolInfo:
 
     name: str
     description: str = ""
-    parameters: dict = field(default_factory=dict)
+    parameters: dict[str, Any] = field(default_factory=dict)
     source: str = "function"
 
     def __post_init__(self) -> None:
@@ -42,7 +44,7 @@ class ToolInfo:
         # Copy so later mutation of the caller's dict cannot change us.
         object.__setattr__(self, "parameters", copy.deepcopy(self.parameters))
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "description": self.description,
@@ -51,7 +53,7 @@ class ToolInfo:
         }
 
 
-def _first_docstring_line(obj) -> str:
+def _first_docstring_line(obj: object) -> str:
     doc = getattr(obj, "__doc__", None) or ""
     for line in str(doc).splitlines():
         stripped = line.strip()
@@ -60,29 +62,33 @@ def _first_docstring_line(obj) -> str:
     return ""
 
 
-def _parameters_from_mapping(mapping) -> dict:
+def _parameters_from_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
     """Extract a parameters dict from a mapping, honoring aliases."""
     for key in ("parameters", "input_schema", "inputSchema", "schema"):
         if key in mapping and mapping[key] is not None:
             params = mapping[key]
             if not isinstance(params, dict):
-                raise ValueError(f"parameters must be a dict, got {type(params).__name__}")
+                raise ValueError(
+                    f"parameters must be a dict, got {type(params).__name__}"
+                )
             return params
     return {}
 
 
-def _parameters_from_object(obj) -> dict:
+def _parameters_from_object(obj: object) -> dict[str, Any]:
     for attr in ("parameters", "input_schema", "inputSchema", "schema"):
         if hasattr(obj, attr):
             params = getattr(obj, attr)
             if params is not None:
                 if not isinstance(params, dict):
-                    raise ValueError(f"{attr} must be a dict, got {type(params).__name__}")
+                    raise ValueError(
+                        f"{attr} must be a dict, got {type(params).__name__}"
+                    )
                 return params
     return {}
 
 
-def _normalize_dict(tool: dict) -> ToolInfo:
+def _normalize_dict(tool: dict[str, Any]) -> ToolInfo:
     name = tool.get("name")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("tool dict requires a non-empty 'name'")
@@ -100,7 +106,7 @@ def _normalize_dict(tool: dict) -> ToolInfo:
     )
 
 
-def _normalize_callable(tool) -> ToolInfo:
+def _normalize_callable(tool: Callable[..., Any]) -> ToolInfo:
     name = getattr(tool, "__name__", None)
     if not isinstance(name, str) or not name.strip():
         raise ValueError("callable tool requires a non-empty __name__")
@@ -112,8 +118,14 @@ def _normalize_callable(tool) -> ToolInfo:
     )
 
 
-def _normalize_object(tool) -> ToolInfo:
-    name = getattr(tool, "name")
+class _NamedTool(Protocol):
+    """Duck-typed tool object: only a ``name`` attribute is required."""
+
+    name: object
+
+
+def _normalize_object(tool: _NamedTool) -> ToolInfo:
+    name = tool.name
     if not isinstance(name, str) or not name.strip():
         raise ValueError("tool object requires a non-empty 'name' attribute")
     description = getattr(tool, "description", "") or ""
@@ -130,7 +142,7 @@ def _normalize_object(tool) -> ToolInfo:
     )
 
 
-def _normalize_one(tool) -> ToolInfo:
+def _normalize_one(tool: object) -> ToolInfo:
     if isinstance(tool, ToolInfo):
         return tool
     if isinstance(tool, dict):
@@ -138,7 +150,7 @@ def _normalize_one(tool) -> ToolInfo:
     # Objects exposing name/description take precedence over callables:
     # a callable object with .name is described by its attributes.
     if hasattr(tool, "name"):
-        return _normalize_object(tool)
+        return _normalize_object(cast(_NamedTool, tool))
     if callable(tool):
         return _normalize_callable(tool)
     raise TypeError(
@@ -147,7 +159,7 @@ def _normalize_one(tool) -> ToolInfo:
     )
 
 
-def discover_tools(tools: Iterable) -> list[ToolInfo]:
+def discover_tools(tools: Iterable[object]) -> list[ToolInfo]:
     """Normalize plain dicts, callables, or name/description objects.
 
     Returns a list of :class:`ToolInfo` in input order. Raises
@@ -157,7 +169,9 @@ def discover_tools(tools: Iterable) -> list[ToolInfo]:
     layer that rejects empty discovery.
     """
     if tools is None or isinstance(tools, (str, bytes, dict)):
-        raise TypeError("tools must be an iterable of tool descriptions, not a single tool")
+        raise TypeError(
+            "tools must be an iterable of tool descriptions, not a single tool"
+        )
     try:
         items = list(tools)
     except TypeError:
@@ -171,9 +185,18 @@ def discover_tools(tools: Iterable) -> list[ToolInfo]:
     return infos
 
 
-def draft_mandate(tools, *, issuer: str, subject: str, intent: str,
-                  max_depth: int = 1, allow_redelegation: bool = False,
-                  ttl: float = 3600, max_amount=None, scopes=()) -> dict:
+def draft_mandate(
+    tools: Iterable[object],
+    *,
+    issuer: str,
+    subject: str,
+    intent: str,
+    max_depth: int = 1,
+    allow_redelegation: bool = False,
+    ttl: float = 3600,
+    max_amount: float | None = None,
+    scopes: Iterable[str] = (),
+) -> dict[str, Any]:
     """Draft an unsigned root mandate from discovered tools.
 
     Every discovered tool becomes a candidate action and a candidate
@@ -210,12 +233,20 @@ def draft_mandate(tools, *, issuer: str, subject: str, intent: str,
 
 
 _ISSUE_KEYS = (
-    "issuer", "subject", "intent", "actions", "resources",
-    "scopes", "max_amount", "ttl", "max_depth", "allow_redelegation",
+    "issuer",
+    "subject",
+    "intent",
+    "actions",
+    "resources",
+    "scopes",
+    "max_amount",
+    "ttl",
+    "max_depth",
+    "allow_redelegation",
 )
 
 
-def draft_to_issue_kwargs(draft: dict) -> dict:
+def draft_to_issue_kwargs(draft: dict[str, Any]) -> dict[str, Any]:
     """Convert an (edited) draft back to ``issue()`` arguments, minus key.
 
     Only ``issue()`` parameters are returned — never ``key``, ``status``,
