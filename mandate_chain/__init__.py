@@ -44,6 +44,7 @@ from .discovery import (
     draft_to_issue_kwargs,
 )
 from .guard import Guard, guarded_tool
+from .mcp_adapter import McpGuard, mcp_draft_mandate, mcp_tools_to_discovery
 from .signing import (
     CryptographyUnavailable,
     Ed25519Signer,
@@ -65,6 +66,7 @@ __all__ = [
     "Registry",
     "ToolInfo", "discover_tools", "draft_mandate", "draft_to_issue_kwargs",
     "Guard", "guarded_tool",
+    "McpGuard", "mcp_draft_mandate", "mcp_tools_to_discovery",
     "CryptographyUnavailable", "Ed25519Signer", "Ed25519Verifier",
     "HmacSigner", "Signer", "Verifier",
 ]

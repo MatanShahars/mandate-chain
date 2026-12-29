@@ -294,6 +294,104 @@ guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root],
 tools. Wrapping them in a `Guard` makes every call pass through the
 mandate chain — a tool the human never approved simply does not run.
 
+### MCP adapter
+
+**What it is.** A thin, stdlib-only adapter between MCP JSON shapes and
+mandate-chain — no MCP SDK. `mcp_tools_to_discovery()` converts MCP
+`tools/list` dicts (`name`, `description`, `inputSchema`) into the same
+`ToolInfo` list `discover_tools()` produces, tagging tools without an
+explicit `source` as `source="mcp"`. `mcp_draft_mandate()` turns MCP
+tools into an unsigned draft for human review. `McpGuard` wraps an
+existing `Guard`: an MCP `tools/call` (tool name + JSON arguments)
+becomes `Guard.call(action=<name>, resource=resource_of(name, arguments),
+...)`, returning an MCP-style `{"content": [{"type": "text", ...}],
+"isError": False}` result on success. `McpGuard.call_async` mirrors
+`Guard.call_async`.
+
+**What it enables.** An MCP client or server adopts mandate gating
+without hand-converting `inputSchema` into discovery input or wiring
+`tools/call` through `Guard` by hand. The resource is never guessed:
+the caller supplies `resource_of(tool, arguments) -> str`, and the
+amount is passed explicitly with `amount=`. Denials propagate as the
+usual `IntentMismatch` / `IrreversibleHold` / `MandateError` exceptions,
+and arguments are not injected into `ctx` — specs read state from
+`ctx[resource]` as everywhere else.
+
+**How to use it.**
+
+```python
+from mandate_chain import (
+    ActionSpec, Guard, IntentMismatch, Ledger, McpGuard, Registry,
+    Reversibility, draft_to_issue_kwargs, issue, mcp_draft_mandate,
+    mcp_tools_to_discovery,
+)
+
+ALICE = b"alice-key"
+mcp_tools = [
+    {"name": "refund", "description": "Refund a customer.",
+     "inputSchema": {"type": "object",
+                     "properties": {"customer_id": {"type": "string"}}}},
+    {"name": "send_email", "description": "Email a customer (irreversible).",
+     "inputSchema": {"type": "object",
+                     "properties": {"ticket_id": {"type": "string"}}}},
+]
+
+infos = mcp_tools_to_discovery(mcp_tools)
+assert infos[0].parameters["properties"]["customer_id"]["type"] == "string"
+assert infos[0].source == "mcp"
+
+# Unsigned draft for human review — grants nothing, signs nothing.
+draft = mcp_draft_mandate(mcp_tools, issuer="alice",
+                          subject="orchestrator",
+                          intent="resolve ticket #42", max_amount=100.0)
+assert draft["actions"] == ["refund", "send_email"]
+# Human review: replace tool: candidates with real resources, then issue.
+draft["resources"] = ["customer:7", "ticket:42"]
+root = issue(key=ALICE, **draft_to_issue_kwargs(draft))
+
+
+def resource_of(tool, arguments):
+    if tool == "refund":
+        return f"customer:{arguments['customer_id']}"
+    return f"ticket:{arguments['ticket_id']}"
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+reg = Registry()
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root])
+mcp = McpGuard(guard, resource_of=resource_of)
+ctx = {"customer:7": {"balance": 0.0}}
+
+result = mcp.call("refund", {"customer_id": "7"}, ctx=ctx, amount=25.0)
+assert result == {"content": [{"type": "text", "text": "25.0"}],
+                  "isError": False}
+assert ctx["customer:7"]["balance"] == 25.0
+
+# Resource derived from arguments: customer 999 is not in the mandate.
+try:
+    mcp.call("refund", {"customer_id": "999"}, ctx=ctx, amount=25.0)
+    raise AssertionError("unlisted resource should be denied")
+except IntentMismatch:
+    pass
+print("mcp adapter ok")
+```
+
+**Scenario it solves.** An agent speaks MCP. Its `tools/list` becomes
+discovery input and an unsigned draft, and every `tools/call` passes
+through the mandate gate — a tool the human never approved, a resource
+derived from the arguments that is not in the mandate, or an amount over
+the cap simply does not run.
+
 ### Async execution
 
 **What it is.** `Executor.execute_async` / `Executor.rollback_async`
@@ -1110,6 +1208,9 @@ All names below are exported from `mandate_chain`.
 | `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
 | `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
 | `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
+| `McpGuard` | `McpGuard(guard, *, resource_of)`; `call(name, arguments=None, *, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
+| `mcp_tools_to_discovery` | `mcp_tools_to_discovery(mcp_tools)` |
+| `mcp_draft_mandate` | `mcp_draft_mandate(mcp_tools, *, issuer, subject, intent, **draft_kwargs)` |
 | `guarded_tool` | `guarded_tool(spec, *, chain, keys, resource, ctx, amount=None, confirm=False, now=None, revoked=(), executor=None, run_id=None)` |
 | `discover_tools` | `discover_tools(tools)` |
 | `draft_mandate` | `draft_mandate(tools, *, issuer, subject, intent, max_depth=1, allow_redelegation=False, ttl=3600, max_amount=None, scopes=())` |
