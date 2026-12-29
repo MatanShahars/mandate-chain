@@ -55,7 +55,7 @@ from .signing import (
     Verifier,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.6"
 
 __all__ = [
     "__version__",

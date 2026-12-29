@@ -1,21 +1,33 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mandate-chain"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Intent-bound, attenuating delegation chains for AI agents: signed mandates, action receipts, and compensating undo"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "Matan Shahar" }]
 keywords = ["ai-agents", "delegation", "authorization", "undo", "compensation", "mcp", "security"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
+    "Topic :: Software Development :: Libraries",
 ]
+
+[project.urls]
+Homepage = "https://github.com/MatanShahars/mandate-chain"
+Repository = "https://github.com/MatanShahars/mandate-chain"
+Issues = "https://github.com/MatanShahars/mandate-chain/issues"
 
 [project.optional-dependencies]
 ed25519 = ["cryptography>=42"]
@@ -25,3 +37,6 @@ mandate-chain = "mandate_chain.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mandate_chain*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "mandate_chain.__version__"}
