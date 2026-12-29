@@ -1,14 +1,16 @@
 """Command-line demo and chain verification."""
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
+from typing import Any, cast
 
-from . import __version__
-from .executor import Executor, Registry, ActionSpec, Reversibility
+from .executor import ActionSpec, Executor, Registry, Reversibility
 from .ledger import Ledger, Receipt
 from .mandate import Mandate, MandateError, delegate, issue, verify_chain
 
@@ -18,54 +20,91 @@ SUPPORT = b"support-key"
 
 
 def demo() -> int:
-    root = issue(key=ALICE, issuer="alice", subject="orchestrator",
-                 intent="resolve support ticket #42",
-                 actions=["read_ticket", "refund", "send_email"],
-                 resources=["ticket:42", "customer:7", "inbox"],
-                 scopes=["support"], max_amount=100.0, ttl=600,
-                 max_depth=2, allow_redelegation=True)
-    child = delegate(root, key=ORCH, subject="support-agent",
-                     intent="refund customer 7 for ticket 42",
-                     actions=["read_ticket", "refund"],
-                     resources=["ticket:42", "customer:7"], scopes=["support"],
-                     max_amount=50.0, allow_redelegation=False)
-    leaf = verify_chain([root, child], keys={
-        "alice": ALICE, "orchestrator": ORCH, "support-agent": SUPPORT})
-    print(f"chain OK: root {root.id[:8]} -> leaf {leaf.id[:8]} "
-          f"(actions={sorted(leaf.actions)}, max_amount={leaf.max_amount})")
+    root = issue(
+        key=ALICE,
+        issuer="alice",
+        subject="orchestrator",
+        intent="resolve support ticket #42",
+        actions=["read_ticket", "refund", "send_email"],
+        resources=["ticket:42", "customer:7", "inbox"],
+        scopes=["support"],
+        max_amount=100.0,
+        ttl=600,
+        max_depth=2,
+        allow_redelegation=True,
+    )
+    child = delegate(
+        root,
+        key=ORCH,
+        subject="support-agent",
+        intent="refund customer 7 for ticket 42",
+        actions=["read_ticket", "refund"],
+        resources=["ticket:42", "customer:7"],
+        scopes=["support"],
+        max_amount=50.0,
+        allow_redelegation=False,
+    )
+    leaf = verify_chain(
+        [root, child],
+        keys={"alice": ALICE, "orchestrator": ORCH, "support-agent": SUPPORT},
+    )
+    print(
+        f"chain OK: root {root.id[:8]} -> leaf {leaf.id[:8]} "
+        f"(actions={sorted(leaf.actions)}, max_amount={leaf.max_amount})"
+    )
 
-    ctx = {"ticket:42": {"status": "open"}, "customer:7": {"balance": 0.0}}
+    ctx: dict[str, Any] = {
+        "ticket:42": {"status": "open"},
+        "customer:7": {"balance": 0.0},
+    }
 
-    def do_refund(c):
+    def do_refund(c: dict[str, Any]) -> float:
         c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
         return 25.0
 
-    def undo_refund(c, amount):
-        c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+    def undo_refund(c: dict[str, Any], amount: object) -> None:
+        c["customer:7"]["balance"] = round(
+            c["customer:7"]["balance"] - cast(float, amount), 2
+        )
 
-    def do_send(c):
+    def do_send(c: dict[str, Any]) -> bool:
         c["inbox"] = {"sent": True}
         return True
 
     reg = Registry()
-    reg.register(ActionSpec("refund", Reversibility.COMPENSABLE, do_refund, undo_refund))
+    reg.register(
+        ActionSpec("refund", Reversibility.COMPENSABLE, do_refund, undo_refund)
+    )
     reg.register(ActionSpec("send_email", Reversibility.IRREVERSIBLE, do_send))
     ex = Executor(reg, Ledger())
 
-    ex.execute(run_id="r1", chain=[root, child], keys={
-        "alice": ALICE, "orchestrator": ORCH}, action="refund",
-        resource="customer:7", ctx=ctx, amount=25.0)
+    ex.execute(
+        run_id="r1",
+        chain=[root, child],
+        keys={"alice": ALICE, "orchestrator": ORCH},
+        action="refund",
+        resource="customer:7",
+        ctx=ctx,
+        amount=25.0,
+    )
     print(f"refund executed: balance={ctx['customer:7']['balance']}")
-    print(f"rollback: {ex.rollback('r1', ctx=ctx, keys={'alice': ALICE, 'orchestrator': ORCH})}"
-          f" balance={ctx['customer:7']['balance']}")
+    print(
+        f"rollback: {ex.rollback('r1', ctx=ctx, keys={'alice': ALICE, 'orchestrator': ORCH})}"
+        f" balance={ctx['customer:7']['balance']}"
+    )
 
     try:
         # send_email is in the root mandate only (child was narrowed to
         # read_ticket/refund), so the irreversible hold is exercised on
         # the root chain.
-        ex.execute(run_id="r2", chain=[root], keys={
-            "alice": ALICE}, action="send_email",
-            resource="inbox", ctx=ctx)
+        ex.execute(
+            run_id="r2",
+            chain=[root],
+            keys={"alice": ALICE},
+            action="send_email",
+            resource="inbox",
+            ctx=ctx,
+        )
     except Exception as exc:  # IrreversibleHold expected
         print(f"send_email held (irreversible, needs confirm): {type(exc).__name__}")
     print(f"ledger valid: {ex.ledger.verify()} receipts={len(ex.ledger.receipts)}")
@@ -102,7 +141,9 @@ def _first_bad_receipt_index(receipts: list[Receipt]) -> int | None:
             return i
         payload = json.dumps(
             {k: v for k, v in asdict(r).items() if k != "hash"},
-            sort_keys=True, default=str).encode()
+            sort_keys=True,
+            default=str,
+        ).encode()
         if hashlib.sha256(payload).hexdigest() != r.hash:
             return i
         prev = r.hash
@@ -148,7 +189,8 @@ def _load_keys(path: str) -> dict[str, bytes]:
         if not isinstance(value, str):
             raise ValueError(
                 f"key for issuer {issuer!r} must be a string, "
-                f"got {type(value).__name__}")
+                f"got {type(value).__name__}"
+            )
         keys[issuer] = value.encode("utf-8")
     return keys
 
@@ -187,27 +229,27 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mandate-chain",
         description="Verify mandate chains and receipt ledgers. "
-                    "Run with no arguments for the demo.")
+        "Run with no arguments for the demo.",
+    )
     sub = parser.add_subparsers(dest="command")
 
     p_demo = sub.add_parser("demo", help="run the built-in demo")
     p_demo.set_defaults(func=lambda _args: demo())
 
-    p_ledger = sub.add_parser(
-        "verify-ledger", help="verify a JSONL ledger file")
+    p_ledger = sub.add_parser("verify-ledger", help="verify a JSONL ledger file")
     p_ledger.add_argument("path", help="JSONL ledger file (Ledger(path=...) mirror)")
     p_ledger.set_defaults(func=lambda args: _verify_ledger(args.path))
 
-    p_chain = sub.add_parser(
-        "verify-chain", help="verify a mandate chain JSON file")
+    p_chain = sub.add_parser("verify-chain", help="verify a mandate chain JSON file")
     p_chain.add_argument("path", help="JSON array of mandate objects")
-    p_chain.add_argument("--keys", required=True,
-                         help="JSON object mapping issuer -> UTF-8 key string")
+    p_chain.add_argument(
+        "--keys", required=True, help="JSON object mapping issuer -> UTF-8 key string"
+    )
     p_chain.set_defaults(func=lambda args: _verify_chain(args.path, args.keys))
     return parser
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         return demo()
@@ -217,10 +259,11 @@ def main(argv=None) -> int:
         # argparse exits 0 for --help and 2 for usage errors; keep the
         # main() -> int contract instead of propagating SystemExit.
         return int(exc.code) if isinstance(exc.code, int) else 0
-    if not hasattr(args, "func"):
+    func = getattr(args, "func", None)
+    if not callable(func):
         # Bare invocation was handled above; unreachable, but keep safe.
         return 2
-    return args.func(args)
+    return func(args)
 
 
 if __name__ == "__main__":

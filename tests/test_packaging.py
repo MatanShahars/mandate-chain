@@ -30,9 +30,15 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(project["requires-python"], ">=3.10")
         self.assertEqual(project["license"], "MIT")
         urls = project["urls"]
-        self.assertEqual(urls["Homepage"], "https://github.com/MatanShahars/mandate-chain")
-        self.assertEqual(urls["Repository"], "https://github.com/MatanShahars/mandate-chain")
-        self.assertEqual(urls["Issues"], "https://github.com/MatanShahars/mandate-chain/issues")
+        self.assertEqual(
+            urls["Homepage"], "https://github.com/MatanShahars/mandate-chain"
+        )
+        self.assertEqual(
+            urls["Repository"], "https://github.com/MatanShahars/mandate-chain"
+        )
+        self.assertEqual(
+            urls["Issues"], "https://github.com/MatanShahars/mandate-chain/issues"
+        )
         classifiers = project["classifiers"]
         for prefix in (
             "Development Status ::",

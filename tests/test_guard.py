@@ -3,8 +3,15 @@ import tempfile
 import unittest
 
 from mandate_chain import (
-    ActionSpec, IntentMismatch, IrreversibleHold, Ledger, MandateError,
-    Registry, Reversibility, SqliteRunJournal, issue,
+    ActionSpec,
+    IntentMismatch,
+    IrreversibleHold,
+    Ledger,
+    MandateError,
+    Registry,
+    Reversibility,
+    SqliteRunJournal,
+    issue,
 )
 from mandate_chain.guard import Guard, guarded_tool
 
@@ -13,28 +20,42 @@ KEYS = {"alice": ALICE}
 
 
 def root_chain(**overrides):
-    base = dict(key=ALICE, issuer="alice", subject="orchestrator",
-                intent="resolve ticket", actions=["read", "refund", "send"],
-                resources=["ticket:1", "customer:1"], scopes=["support"],
-                max_amount=100.0, ttl=3600, max_depth=1)
+    base = dict(
+        key=ALICE,
+        issuer="alice",
+        subject="orchestrator",
+        intent="resolve ticket",
+        actions=["read", "refund", "send"],
+        resources=["ticket:1", "customer:1"],
+        scopes=["support"],
+        max_amount=100.0,
+        ttl=3600,
+        max_depth=1,
+    )
     base.update(overrides)
     return [issue(**base)]
 
 
 def make_refund_spec():
     return ActionSpec(
-        "refund", Reversibility.COMPENSABLE,
-        lambda c: c["customer:1"].__setitem__(
-            "balance", c["customer:1"]["balance"] + 25.0) or 25.0,
+        "refund",
+        Reversibility.COMPENSABLE,
+        lambda c: (
+            c["customer:1"].__setitem__("balance", c["customer:1"]["balance"] + 25.0)
+            or 25.0
+        ),
         lambda c, amt: c["customer:1"].__setitem__(
-            "balance", c["customer:1"]["balance"] - amt),
+            "balance", c["customer:1"]["balance"] - amt
+        ),
     )
 
 
 def make_send_spec():
     return ActionSpec(
-        "send", Reversibility.IRREVERSIBLE,
-        lambda c: c.__setitem__("sent", True) or True)
+        "send",
+        Reversibility.IRREVERSIBLE,
+        lambda c: c.__setitem__("sent", True) or True,
+    )
 
 
 class GuardTests(unittest.TestCase):
@@ -88,21 +109,36 @@ class GuardTests(unittest.TestCase):
 
     def test_guarded_tool_allowed(self):
         result = guarded_tool(
-            make_refund_spec(), chain=self.chain, keys=KEYS,
-            resource="customer:1", ctx=self.ctx, amount=25.0)
+            make_refund_spec(),
+            chain=self.chain,
+            keys=KEYS,
+            resource="customer:1",
+            ctx=self.ctx,
+            amount=25.0,
+        )
         self.assertEqual(result, 25.0)
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
 
     def test_guarded_tool_unlisted_denied(self):
         narrow = root_chain(actions=["read"], resources=["ticket:1"])
         with self.assertRaises(IntentMismatch):
-            guarded_tool(make_refund_spec(), chain=narrow, keys=KEYS,
-                         resource="customer:1", ctx=self.ctx)
+            guarded_tool(
+                make_refund_spec(),
+                chain=narrow,
+                keys=KEYS,
+                resource="customer:1",
+                ctx=self.ctx,
+            )
 
     def test_guarded_tool_irreversible_held_without_confirm(self):
         with self.assertRaises(IrreversibleHold):
-            guarded_tool(make_send_spec(), chain=self.chain, keys=KEYS,
-                         resource="ticket:1", ctx=self.ctx)
+            guarded_tool(
+                make_send_spec(),
+                chain=self.chain,
+                keys=KEYS,
+                resource="ticket:1",
+                ctx=self.ctx,
+            )
         self.assertNotIn("sent", self.ctx)
 
     def test_guard_amount_over_leaf_denied(self):
@@ -121,8 +157,9 @@ class GuardTests(unittest.TestCase):
     def test_guard_per_call_chain_override(self):
         # Built before issuing: chain supplied per call instead.
         guard = Guard(self.reg, self.ledger, KEYS)
-        guard.call("refund", "customer:1", self.ctx, amount=25.0,
-                   run_id="g9", chain=self.chain)
+        guard.call(
+            "refund", "customer:1", self.ctx, amount=25.0, run_id="g9", chain=self.chain
+        )
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
 
 
@@ -147,17 +184,18 @@ class GuardRunJournalTests(unittest.TestCase):
 
     def test_guard_run_journal_keyword_executes_and_persists_step(self):
         journal = self._open_journal()
-        guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
-                      run_journal=journal)
+        guard = Guard(
+            self._registry(), Ledger(), KEYS, chain=self.chain, run_journal=journal
+        )
         self.assertIs(guard.executor.run_journal, journal)
-        result = guard.call("refund", "customer:1", self.ctx, amount=25.0,
-                            run_id="gj1")
+        result = guard.call("refund", "customer:1", self.ctx, amount=25.0, run_id="gj1")
         self.assertEqual(result, 25.0)
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
         self.assertEqual(guard.executor._runs, {})
         (step,) = journal.steps("gj1")
-        self.assertEqual((step.seq, step.action, step.resource),
-                         (0, "refund", "customer:1"))
+        self.assertEqual(
+            (step.seq, step.action, step.resource), (0, "refund", "customer:1")
+        )
         self.assertEqual(step.before_value, {"balance": 0.0})
         self.assertEqual(step.after_value, {"balance": 25.0})
         self.assertEqual(step.result, 25.0)
@@ -166,26 +204,26 @@ class GuardRunJournalTests(unittest.TestCase):
         journal = self._open_journal()
         guard = Guard(self._registry(), Ledger(), KEYS, self.chain, journal)
         self.assertIs(guard.executor.run_journal, journal)
-        result = guard.call("refund", "customer:1", self.ctx, amount=25.0,
-                            run_id="gj2")
+        result = guard.call("refund", "customer:1", self.ctx, amount=25.0, run_id="gj2")
         self.assertEqual(result, 25.0)
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
         self.assertEqual([s.action for s in journal.steps("gj2")], ["refund"])
 
     def test_guard_run_journal_rollback_after_restart_with_new_guard(self):
         journal = self._open_journal()
-        guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
-                      run_journal=journal)
-        guard.call("refund", "customer:1", self.ctx, amount=25.0,
-                   run_id="gj-restart")
+        guard = Guard(
+            self._registry(), Ledger(), KEYS, chain=self.chain, run_journal=journal
+        )
+        guard.call("refund", "customer:1", self.ctx, amount=25.0, run_id="gj-restart")
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
         journal.close()
 
         # Restart: fresh Registry (specs re-registered), fresh Ledger,
         # reopened journal, new Guard over the same journal file.
         reopened = self._open_journal()
-        new_guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
-                          run_journal=reopened)
+        new_guard = Guard(
+            self._registry(), Ledger(), KEYS, chain=self.chain, run_journal=reopened
+        )
         self.assertEqual(new_guard.rollback("gj-restart", self.ctx), ["refund"])
         self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
         self.assertEqual(reopened.steps("gj-restart"), [])

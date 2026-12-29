@@ -13,19 +13,37 @@ ALICE, ORCH = b"alice-key", b"orch-key"
 def run_cli(*args, cwd=None):
     return subprocess.run(
         [sys.executable, "-m", "mandate_chain", *args],
-        capture_output=True, text=True, cwd=cwd, timeout=60)
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        timeout=60,
+    )
 
 
 def make_chain():
-    root = issue(key=ALICE, issuer="alice", subject="orchestrator",
-                 intent="resolve ticket", actions=["read", "refund", "send"],
-                 resources=["ticket:1", "customer:1"], scopes=["support"],
-                 max_amount=100.0, ttl=3600, max_depth=2,
-                 allow_redelegation=True)
-    child = delegate(root, key=ORCH, subject="support-agent",
-                     intent="refund customer 1", actions=["refund"],
-                     resources=["customer:1"], scopes=["support"],
-                     max_amount=50.0)
+    root = issue(
+        key=ALICE,
+        issuer="alice",
+        subject="orchestrator",
+        intent="resolve ticket",
+        actions=["read", "refund", "send"],
+        resources=["ticket:1", "customer:1"],
+        scopes=["support"],
+        max_amount=100.0,
+        ttl=3600,
+        max_depth=2,
+        allow_redelegation=True,
+    )
+    child = delegate(
+        root,
+        key=ORCH,
+        subject="support-agent",
+        intent="refund customer 1",
+        actions=["refund"],
+        resources=["customer:1"],
+        scopes=["support"],
+        max_amount=50.0,
+    )
     return [root, child]
 
 
@@ -43,10 +61,16 @@ def make_ledger(directory, count=3):
     path = os.path.join(directory, "ledger.jsonl")
     ledger = Ledger(path=path)
     for i in range(count):
-        ledger.append(run_id=f"r{i}", mandate_id=f"m{i}", action="refund",
-                      resource="customer:1", amount=25.0,
-                      before_hash="b" * 64, after_hash="a" * 64,
-                      result="executed")
+        ledger.append(
+            run_id=f"r{i}",
+            mandate_id=f"m{i}",
+            action="refund",
+            resource="customer:1",
+            amount=25.0,
+            before_hash="b" * 64,
+            after_hash="a" * 64,
+            result="executed",
+        )
     return path
 
 
@@ -121,8 +145,10 @@ class VerifyChainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             chain_path, keys_path = write_chain_and_keys(d)
             missing = os.path.join(d, "missing.json")
-            for args in (("verify-chain", missing, "--keys", keys_path),
-                         ("verify-chain", chain_path, "--keys", missing)):
+            for args in (
+                ("verify-chain", missing, "--keys", keys_path),
+                ("verify-chain", chain_path, "--keys", missing),
+            ):
                 with self.subTest(args=args):
                     proc = run_cli(*args)
                     self.assertNotEqual(proc.returncode, 0)
@@ -131,14 +157,12 @@ class VerifyChainTests(unittest.TestCase):
     def test_verify_chain_bad_keys_exit_nonzero(self):
         with tempfile.TemporaryDirectory() as d:
             chain_path, _ = write_chain_and_keys(d)
-            for payload in ("{not json", '{"alice": 42}',
-                            '["alice"]'):
+            for payload in ("{not json", '{"alice": 42}', '["alice"]'):
                 with self.subTest(payload=payload):
                     keys_path = os.path.join(d, "keys.json")
                     with open(keys_path, "w", encoding="utf-8") as fh:
                         fh.write(payload)
-                    proc = run_cli("verify-chain", chain_path,
-                                   "--keys", keys_path)
+                    proc = run_cli("verify-chain", chain_path, "--keys", keys_path)
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertTrue(proc.stderr.strip())
 

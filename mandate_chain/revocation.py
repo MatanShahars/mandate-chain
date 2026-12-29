@@ -26,12 +26,13 @@ memory, for tests and single-process use. ``Guard`` only calls
 ``all()``, so either store — or any object with a compatible ``all()``
 — can be passed as ``revocation_store=``.
 """
+
 from __future__ import annotations
 
 import os
 import sqlite3
 import time
-
+from types import TracebackType
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS revocations (
@@ -51,7 +52,9 @@ class SqliteRevocationStore:
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, exist_ok=True)
         # Autocommit mode: transactions are explicit (BEGIN IMMEDIATE).
-        self._conn = sqlite3.connect(path, isolation_level=None)
+        self._conn: sqlite3.Connection | None = sqlite3.connect(
+            path, isolation_level=None
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
@@ -103,11 +106,16 @@ class SqliteRevocationStore:
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> "SqliteRevocationStore":
+    def __enter__(self) -> SqliteRevocationStore:
         self._require_open()
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()
 
 
@@ -118,7 +126,7 @@ class RevocationSet:
     too: there is no un-revoke.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._revoked: dict[str, str] = {}
         self._closed = False
 
@@ -144,11 +152,16 @@ class RevocationSet:
     def close(self) -> None:
         self._closed = True
 
-    def __enter__(self) -> "RevocationSet":
+    def __enter__(self) -> RevocationSet:
         self._require_open()
         return self
 
-    def __exit__(self, *exc) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()
 
 

@@ -18,11 +18,12 @@ What changes is *who* produces and checks that string.
 mapping key is authoritative; ``public_id`` is convenience metadata
 (e.g. for building ``{signer.public_id: signer}`` dicts).
 """
+
 from __future__ import annotations
 
 import hashlib
 import hmac
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from .mandate import MandateError
 
@@ -32,9 +33,13 @@ class CryptographyUnavailable(MandateError):
     is not installed (``pip install mandate-chain[ed25519]``)."""
 
 
-def _import_cryptography():
+def _import_cryptography() -> Any:
     """The raw ``cryptography`` import (seam for tests to simulate a
-    missing extra without uninstalling anything)."""
+    missing extra without uninstalling anything).
+
+    Returns ``Any``: ``cryptography`` is an optional extra, lazily
+    imported, and intentionally absent from the dev venv.
+    """
     import cryptography
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PrivateKey,
@@ -45,13 +50,18 @@ def _import_cryptography():
         load_pem_public_key,
     )
 
-    return cryptography, Ed25519PrivateKey, Ed25519PublicKey, (
-        load_pem_private_key,
-        load_pem_public_key,
+    return (
+        cryptography,
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+        (
+            load_pem_private_key,
+            load_pem_public_key,
+        ),
     )
 
 
-def _load_cryptography():
+def _load_cryptography() -> Any:
     """Import and return the ``cryptography`` package, or raise
     :class:`CryptographyUnavailable`."""
     try:
@@ -84,7 +94,7 @@ class HmacSigner:
     ``hmac.new(key, canonical, hashlib.sha256).hexdigest()``.
     """
 
-    def __init__(self, key: bytes, *, public_id: str | None = None):
+    def __init__(self, key: bytes | bytearray, *, public_id: str | None = None) -> None:
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("HmacSigner key must be bytes")
         self._key = bytes(key)
@@ -105,7 +115,7 @@ def _pem_bytes(pem: bytes | str) -> bytes:
     return bytes(pem)
 
 
-def _public_id(public_key, *, explicit: str | None) -> str:
+def _public_id(public_key: Any, *, explicit: str | None) -> str:
     if explicit:
         return explicit
     # Deterministic fingerprint of the raw Ed25519 public key.
@@ -118,7 +128,9 @@ class Ed25519Signer:
     public key derived from it, so a signer can also sit in a
     ``verifiers``/``keys`` mapping directly."""
 
-    def __init__(self, private_pem: bytes | str, *, public_id: str | None = None):
+    def __init__(
+        self, private_pem: bytes | str, *, public_id: str | None = None
+    ) -> None:
         _, Ed25519PrivateKey, _, (load_pem_private_key, _) = _load_cryptography()
         try:
             key = load_pem_private_key(_pem_bytes(private_pem), password=None)
@@ -126,20 +138,24 @@ class Ed25519Signer:
             raise MandateError(f"invalid Ed25519 private key PEM: {exc}") from exc
         if not isinstance(key, Ed25519PrivateKey):
             raise MandateError("private key is not an Ed25519 key")
-        self._key = key
+        self._key: Any = key
         self.public_id = _public_id(key.public_key(), explicit=public_id)
 
     def sign(self, canonical: bytes) -> str:
         return self._key.sign(canonical).hex()
 
     def verify(self, canonical: bytes, signature: str) -> bool:
-        return Ed25519Verifier._verify_with(self._key.public_key(), canonical, signature)
+        return Ed25519Verifier._verify_with(
+            self._key.public_key(), canonical, signature
+        )
 
 
 class Ed25519Verifier:
     """Verifies Ed25519 signatures with a public key (PEM)."""
 
-    def __init__(self, public_pem: bytes | str, *, public_id: str | None = None):
+    def __init__(
+        self, public_pem: bytes | str, *, public_id: str | None = None
+    ) -> None:
         _, _, Ed25519PublicKey, (_, load_pem_public_key) = _load_cryptography()
         try:
             key = load_pem_public_key(_pem_bytes(public_pem))
@@ -147,11 +163,11 @@ class Ed25519Verifier:
             raise MandateError(f"invalid Ed25519 public key PEM: {exc}") from exc
         if not isinstance(key, Ed25519PublicKey):
             raise MandateError("public key is not an Ed25519 key")
-        self._key = key
+        self._key: Any = key
         self.public_id = _public_id(key, explicit=public_id)
 
     @staticmethod
-    def _verify_with(public_key, canonical: bytes, signature: str) -> bool:
+    def _verify_with(public_key: Any, canonical: bytes, signature: str) -> bool:
         if not isinstance(signature, str):
             return False
         try:
@@ -170,7 +186,7 @@ class Ed25519Verifier:
         return self._verify_with(self._key, canonical, signature)
 
 
-def _normalize_verifier(value) -> Verifier:
+def _normalize_verifier(value: object) -> Verifier:
     """Normalize one ``keys``/``verifiers`` mapping value to a Verifier.
 
     ``bytes``/``bytearray`` become an :class:`HmacSigner`; an object
@@ -179,21 +195,24 @@ def _normalize_verifier(value) -> Verifier:
     if isinstance(value, (bytes, bytearray)):
         return HmacSigner(bytes(value))
     if hasattr(value, "verify"):
-        return value
+        return cast(Verifier, value)
     raise MandateError(
         f"keys/verifiers values must be bytes or a Signer/Verifier, "
-        f"got {type(value).__name__}")
+        f"got {type(value).__name__}"
+    )
 
 
-def _resolve_signer(*, key, signer) -> Signer:
+def _resolve_signer(*, key: bytes | bytearray | None, signer: Signer | None) -> Signer:
     """Resolve the exactly-one-of ``key``/``signer`` pair for issue/delegate."""
     if (key is None) == (signer is None):
         raise MandateError("exactly one of 'key' or 'signer' is required")
     if signer is not None:
         if not hasattr(signer, "sign"):
             raise MandateError("signer must provide sign(canonical) -> str")
-        return signer
-    return HmacSigner(key)
+        return cast(Signer, signer)
+    if key is not None:
+        return HmacSigner(key)
+    raise MandateError("exactly one of 'key' or 'signer' is required")
 
 
 __all__ = [

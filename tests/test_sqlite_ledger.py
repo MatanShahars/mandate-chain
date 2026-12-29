@@ -4,8 +4,14 @@ import tempfile
 import unittest
 
 from mandate_chain import (
-    ActionSpec, Executor, Ledger, Registry, Reversibility, SqliteLedger,
-    delegate, issue,
+    ActionSpec,
+    Executor,
+    Ledger,
+    Registry,
+    Reversibility,
+    SqliteLedger,
+    delegate,
+    issue,
 )
 from mandate_chain.ledger import state_hash
 
@@ -14,22 +20,49 @@ KEYS = {"alice": ALICE, "orchestrator": ORCH}
 
 
 def chain():
-    r = issue(key=ALICE, issuer="alice", subject="orchestrator",
-              intent="resolve ticket", actions=["read", "refund", "send"],
-              resources=["ticket:1", "customer:1"], scopes=["support"],
-              max_amount=100.0, ttl=3600, max_depth=2, allow_redelegation=True)
-    c = delegate(r, key=ORCH, subject="support-agent",
-                 intent="refund customer 1", actions=["refund"],
-                 resources=["customer:1"], scopes=["support"], max_amount=50.0)
+    r = issue(
+        key=ALICE,
+        issuer="alice",
+        subject="orchestrator",
+        intent="resolve ticket",
+        actions=["read", "refund", "send"],
+        resources=["ticket:1", "customer:1"],
+        scopes=["support"],
+        max_amount=100.0,
+        ttl=3600,
+        max_depth=2,
+        allow_redelegation=True,
+    )
+    c = delegate(
+        r,
+        key=ORCH,
+        subject="support-agent",
+        intent="refund customer 1",
+        actions=["refund"],
+        resources=["customer:1"],
+        scopes=["support"],
+        max_amount=50.0,
+    )
     return [r, c]
 
 
-def _append(led, run_id, result="executed", amount=25.0, action="refund",
-            resource="customer:1", mandate_id="m1"):
+def _append(
+    led,
+    run_id,
+    result="executed",
+    amount=25.0,
+    action="refund",
+    resource="customer:1",
+    mandate_id="m1",
+):
     return led.append(
-        run_id=run_id, mandate_id=mandate_id, action=action,
-        resource=resource, amount=amount,
-        before_hash=state_hash(0.0), after_hash=state_hash(25.0),
+        run_id=run_id,
+        mandate_id=mandate_id,
+        action=action,
+        resource=resource,
+        amount=amount,
+        before_hash=state_hash(0.0),
+        after_hash=state_hash(25.0),
         result=result,
     )
 
@@ -59,17 +92,18 @@ class SqliteLedgerTests(unittest.TestCase):
         self.assertEqual([r.seq for r in reopened.receipts], [0, 1, 2])
 
     def test_tampered_row_detected(self):
-        for column, value in (("result", "compensated"),
-                              ("prev_hash", "f" * 64),
-                              ("hash", "f" * 64)):
+        for column, value in (
+            ("result", "compensated"),
+            ("prev_hash", "f" * 64),
+            ("hash", "f" * 64),
+        ):
             with self.subTest(column=column):
                 led = self._open()
                 _append(led, "run-a")
                 _append(led, "run-a")
                 led.close()
                 raw = sqlite3.connect(self.path)
-                raw.execute(f"UPDATE receipts SET {column} = ? WHERE seq = 0",
-                            (value,))
+                raw.execute(f"UPDATE receipts SET {column} = ? WHERE seq = 0", (value,))
                 raw.commit()
                 raw.close()
                 reopened = self._open()
@@ -151,15 +185,32 @@ class SqliteLedgerTests(unittest.TestCase):
 
     def test_migrated_ledger_receipt_verifies(self):
         mem = Ledger()
-        r = mem.append(run_id="run-a", mandate_id="m1", action="refund",
-                       resource="customer:1", amount=25.0,
-                       before_hash=state_hash(0.0),
-                       after_hash=state_hash(25.0), result="executed")
+        r = mem.append(
+            run_id="run-a",
+            mandate_id="m1",
+            action="refund",
+            resource="customer:1",
+            amount=25.0,
+            before_hash=state_hash(0.0),
+            after_hash=state_hash(25.0),
+            result="executed",
+        )
         led = self._open()
         led.close()  # create the schema, then insert the foreign receipt raw
-        columns = ("seq", "run_id", "mandate_id", "action", "resource",
-                   "amount", "before_hash", "after_hash", "result",
-                   "prev_hash", "ts", "hash")
+        columns = (
+            "seq",
+            "run_id",
+            "mandate_id",
+            "action",
+            "resource",
+            "amount",
+            "before_hash",
+            "after_hash",
+            "result",
+            "prev_hash",
+            "ts",
+            "hash",
+        )
         raw = sqlite3.connect(self.path)
         raw.execute(
             f"INSERT INTO receipts ({', '.join(columns)}) "
@@ -202,28 +253,47 @@ class SqliteLedgerExecutorTests(unittest.TestCase):
         self.reg = Registry()
         self.ex = Executor(self.reg, self.ledger)
         self.ctx = {"customer:1": {"balance": 0.0}, "ticket:1": {"status": "open"}}
-        self.reg.register(ActionSpec(
-            "refund", Reversibility.COMPENSABLE,
-            lambda c: c["customer:1"].__setitem__("balance", c["customer:1"]["balance"] + 25.0) or 25.0,
-            lambda c, amt: c["customer:1"].__setitem__("balance", c["customer:1"]["balance"] - amt),
-        ))
+        self.reg.register(
+            ActionSpec(
+                "refund",
+                Reversibility.COMPENSABLE,
+                lambda c: (
+                    c["customer:1"].__setitem__(
+                        "balance", c["customer:1"]["balance"] + 25.0
+                    )
+                    or 25.0
+                ),
+                lambda c, amt: c["customer:1"].__setitem__(
+                    "balance", c["customer:1"]["balance"] - amt
+                ),
+            )
+        )
 
     def test_executor_execute_and_rollback_through_sqlite(self):
-        self.ex.execute(run_id="r1", chain=chain(), keys=KEYS, action="refund",
-                        resource="customer:1", ctx=self.ctx, amount=25.0)
+        self.ex.execute(
+            run_id="r1",
+            chain=chain(),
+            keys=KEYS,
+            action="refund",
+            resource="customer:1",
+            ctx=self.ctx,
+            amount=25.0,
+        )
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
         self.assertEqual(self.ex.rollback("r1", ctx=self.ctx, keys=KEYS), ["refund"])
         self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
-        self.assertEqual([r.result for r in self.ledger.receipts],
-                         ["executed", "compensated"])
+        self.assertEqual(
+            [r.result for r in self.ledger.receipts], ["executed", "compensated"]
+        )
         self.assertTrue(self.ledger.verify())
         self.ledger.close()
 
         reopened = SqliteLedger(self.path)
         self.addCleanup(reopened.close)
         self.assertTrue(reopened.verify())
-        self.assertEqual([r.result for r in reopened.receipts],
-                         ["executed", "compensated"])
+        self.assertEqual(
+            [r.result for r in reopened.receipts], ["executed", "compensated"]
+        )
 
 
 if __name__ == "__main__":
