@@ -442,8 +442,9 @@ backends. The chain state is recovered from the last row on open.
 can be verified from disk alone; sequence and chain tip continue
 where they left off. `Executor` works unchanged with it. Durability
 covers receipt *evidence*, not live state — `Executor._runs` is
-in-memory, so rollback still requires the live `Executor` that ran
-the steps.
+in-memory by default, so rollback still requires the live `Executor`
+that ran the steps, unless a durable run journal is configured (see
+[Durable run journal](#durable-run-journal)).
 
 **How to use it.**
 
@@ -490,6 +491,93 @@ print("sqlite ledger ok")
 **Scenario it solves.** A service restarts mid-incident. The ledger
 file alone proves which actions executed, which were held, and which
 were compensated — and new receipts continue the same hash chain.
+
+### Durable run journal
+
+**What it is.** `SqliteRunJournal` persists the completed steps of a
+run — `run_id`, per-run `seq`, `action`, `resource`, and the
+before/after values and result, as JSON text — in a SQLite file,
+using only the standard-library `sqlite3`. Passing
+`run_journal=` to `Executor` makes the journal the source of truth
+for rollback instead of the in-memory `Executor._runs`; without it,
+behavior is unchanged. Compensation callables are still code, not
+data: the journal stores only action names, so a new `Executor`
+resolves each step against a `Registry` with the same specs
+re-registered.
+
+**What it enables.** Rollback survives a process restart. A new
+`Executor` over the same journal file can compensate a run executed
+by a previous instance — the journal is dropped after rollback, and
+values that are not JSON-native round-trip via `str()`, the same
+convention as `state_hash`.
+
+**How to use it.**
+
+```python
+import os
+import tempfile
+
+from mandate_chain import (
+    ActionSpec, Executor, Registry, Reversibility, SqliteLedger,
+    SqliteRunJournal, issue,
+)
+
+ALICE = b"alice-key"
+KEYS = {"alice": ALICE}
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["refund"],
+             resources=["customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600)
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+def make_registry():
+    reg = Registry()
+    reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                            do_refund, undo_refund))
+    return reg
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    ledger_path = os.path.join(tmp, "ledger.db")
+    journal_path = os.path.join(tmp, "journal.db")
+
+    ledger = SqliteLedger(ledger_path)
+    journal = SqliteRunJournal(journal_path)
+    ex = Executor(make_registry(), ledger, run_journal=journal)
+    ctx = {"customer:7": {"balance": 0.0}}
+    ex.execute(run_id="demo-1", chain=[root], keys=KEYS, action="refund",
+               resource="customer:7", ctx=ctx, amount=25.0)
+    assert ctx["customer:7"]["balance"] == 25.0
+    journal.close()
+    ledger.close()
+
+    # Restart: a brand-new Executor over the same files rolls back.
+    ledger = SqliteLedger(ledger_path)
+    journal = SqliteRunJournal(journal_path)
+    ex = Executor(make_registry(), ledger, run_journal=journal)
+    assert ex.rollback("demo-1", ctx=ctx, keys=KEYS) == ["refund"]
+    assert ctx["customer:7"]["balance"] == 0.0
+    assert journal.steps("demo-1") == []
+    assert ledger.verify()
+    journal.close()
+    ledger.close()
+print("durable run journal ok")
+```
+
+**Scenario it solves.** A long-running agent executes a refund, then
+the process restarts before the run finishes. The ledger still proves
+the refund ran, but without a journal the rollback state was gone.
+With `SqliteRunJournal`, the new process re-registers the specs and
+rolls the refund back from disk alone.
 
 ### Reverse-order guarded compensation
 
@@ -861,10 +949,13 @@ unlisted action.
   *judgment*. It does not judge whether an allowed action is wise.
 - **Not a full IAM system.** No user management, no identity
   provider, no account lifecycle.
-- **Run state is in-memory.** `Executor._runs` lives only in the
-  process. A restart preserves ledger evidence (`SqliteLedger`
-  verifies from disk alone) but rollback requires the live
-  `Executor` that ran the steps.
+- **Run state is in-memory by default.** `Executor._runs` lives only
+  in the process. A restart preserves ledger evidence (`SqliteLedger`
+  verifies from disk alone) but rollback requires the live `Executor`
+  that ran the steps — unless a `SqliteRunJournal` is configured via
+  `Executor(..., run_journal=...)`, in which case rollback survives
+  the restart (compensation callables still come from the live
+  `Registry`).
 - **Not a production multi-tenant store.** `Ledger` is in-memory
   with an optional JSONL mirror; `SqliteLedger` adds durable,
   single-writer SQLite persistence. Neither is a multi-tenant
@@ -884,7 +975,7 @@ All names below are exported from `mandate_chain`.
 | `verify_chain` | `verify_chain(chain, *, keys=None, verifiers=None, now=None, revoked=())` |
 | `Mandate` | frozen dataclass: `id, issuer, subject, intent, actions, resources, scopes, max_amount, expires_at, depth, max_depth, allow_redelegation, parent_id, signature` |
 | `Gate.authorize` | `authorize(chain, *, keys, action, resource, amount=None, now=None, revoked=())` |
-| `Executor` | `Executor(registry, ledger)`; `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())`; `rollback(run_id, *, ctx, keys)` |
+| `Executor` | `Executor(registry, ledger, run_journal=None)`; `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())`; `rollback(run_id, *, ctx, keys)` |
 | `Registry` | `register(spec)` / `get(name)` |
 | `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
 | `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
@@ -896,6 +987,8 @@ All names below are exported from `mandate_chain`.
 | `ToolInfo` | frozen dataclass: `name, description="", parameters={}, source="function"` |
 | `Ledger` | `Ledger(path=None)`; `append(*, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result)`; `verify()`; `for_run(run_id)`; `.receipts`, `.path` |
 | `SqliteLedger` | `SqliteLedger(path)` — same surface as `Ledger`, plus `close()` and context-manager support |
+| `SqliteRunJournal` | `SqliteRunJournal(path)`; `record(run_id, action, resource, before, after, result)`; `steps(run_id)`; `drop(run_id)`; `close()` and context-manager support |
+| `RunStep` | frozen dataclass: `run_id, seq, action, resource, before_value, after_value, result` |
 | `Receipt` | frozen dataclass: `seq, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result, prev_hash, ts, hash` |
 | `HmacSigner` | `HmacSigner(key: bytes, *, public_id=None)` |
 | `Ed25519Signer` | `Ed25519Signer(private_pem, *, public_id=None)` |

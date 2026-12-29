@@ -17,10 +17,13 @@ from __future__ import annotations
 import copy
 import enum
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from .ledger import Ledger, state_hash
 from .mandate import IntentMismatch, MandateError, verify_chain
+
+if TYPE_CHECKING:
+    from .run_journal import SqliteRunJournal
 
 
 class Reversibility(enum.Enum):
@@ -84,9 +87,17 @@ class Gate:
 
 
 class Executor:
-    def __init__(self, registry: Registry, ledger: Ledger):
+    def __init__(self, registry: Registry, ledger: Ledger,
+                 run_journal: Optional["SqliteRunJournal"] = None):
         self.registry = registry
         self.ledger = ledger
+        # When a run journal is supplied it is the sole source of truth
+        # for completed steps (durable across restarts); ``_runs`` is
+        # used only in the default in-memory mode. The journal is
+        # caller-owned: this Executor never closes it. Journaled steps
+        # store only action names, so rollback after a restart requires
+        # the specs to be re-registered in ``registry``.
+        self.run_journal = run_journal
         # run_id -> list of (spec, resource, before_value, after_value, result)
         self._runs: dict[str, list] = {}
 
@@ -121,7 +132,10 @@ class Executor:
                            resource=resource, amount=amount,
                            before_hash=state_hash(before),
                            after_hash=state_hash(after), result="executed")
-        self._runs.setdefault(run_id, []).append((spec, resource, before, after, result))
+        if self.run_journal is not None:
+            self.run_journal.record(run_id, action, resource, before, after, result)
+        else:
+            self._runs.setdefault(run_id, []).append((spec, resource, before, after, result))
         return result
 
     def rollback(self, run_id: str, *, ctx: dict, keys) -> list[str]:
@@ -131,7 +145,19 @@ class Executor:
         Steps whose resource changed externally are skipped and recorded
         as ``compensation-skipped`` (escalate, do not overwrite).
         """
-        done = self._runs.pop(run_id, [])
+        if self.run_journal is not None:
+            # Resolve every spec before dropping the journal, so an
+            # unregistered action raises with the run still retryable
+            # and no compensation run yet; then drop, then compensate
+            # (mirroring the pop-first semantics of the in-memory path).
+            done = []
+            for step in self.run_journal.steps(run_id):
+                spec = self.registry.get(step.action)
+                done.append((spec, step.resource, step.before_value,
+                             step.after_value, step.result))
+            self.run_journal.drop(run_id)
+        else:
+            done = self._runs.pop(run_id, [])
         compensated: list[str] = []
         failures: list[str] = []
         for spec, resource, before, after, result in reversed(done):
