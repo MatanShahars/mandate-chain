@@ -1,0 +1,112 @@
+# mandate-chain
+
+**Intent-bound, attenuating delegation chains for AI agents.**
+
+A human issues a signed mandate. An agent may delegate it — but only
+narrower. Every external action is gated on a verified chain, recorded in
+a hash-chained receipt ledger, and compensated in reverse order when a
+run fails. Irreversible actions are held until a human confirms.
+
+Pure Python, standard library only. No dependencies.
+
+## The problem
+
+Agents inherit their parent's full authority, and sub-agents inherit the
+parent's. Claude Code's own docs state subagents inherit the parent
+session's permission rules; when the parent is in `bypassPermissions`,
+that mode cannot be overridden for subagents
+(github.com/anthropics/claude-code#20264). In the community, the same
+story repeats: *"once a message is sent, there's no way to take it back"*
+(r/AI_Agents), *"approval fatigue"* after the 15th prompt (r/LocalLLaMA),
+and sub-agents that "have all the same access the parent did, including
+Slack, GitHub, and everything else" (Builder.io).
+
+Meanwhile, every framework treats these as separate features:
+
+| Concern | Existing answer | What's missing |
+|---|---|---|
+| Authorization | OAuth scopes, policy engines (Cerbos, Auth0) | No monotonic narrowing across *delegation hops*, no intent binding |
+| Undo | File snapshots (`agent-undo`, `agent-rollback`), sagas | No mandate gate, no reversibility classes, no external-change guard |
+| Receipts | Observability traces (LangSmith, AgentOps) | Not hash-chained evidence tied to an authorization chain |
+| Payments | `x402`, ERC-7710 mandates, Alter (YC), Vernot | Commerce only — not general external actions |
+
+`mandate-chain` is the missing layer that combines all three: **the
+mandate chain decides *whether* an action may run; the receipt ledger
+proves *what* ran; the compensation registry undoes it.**
+
+## Quickstart
+
+```bash
+pip install mandate-chain   # or: pip install -e .
+mandate-chain demo
+```
+
+```python
+from mandate_chain import issue, delegate, verify_chain, Executor, Registry, ActionSpec, Reversibility, Ledger
+
+ALICE, ORCH = b"alice-key", b"orchestrator-key"
+KEYS = {"alice": ALICE, "orchestrator": ORCH}
+
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["read", "refund", "send"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600, max_depth=2, allow_redelegation=True)
+
+# Narrowing only: no 'send', one customer, half the budget, no redelegation.
+child = delegate(root, key=ORCH, subject="support-agent",
+                 intent="refund customer 7", actions=["refund"],
+                 resources=["customer:7"], scopes=["support"], max_amount=50.0)
+
+leaf = verify_chain([root, child], keys=KEYS)  # offline, no trust in transport
+
+reg = Registry()
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        execute=lambda ctx: ..., compensate=lambda ctx, r: ...))
+ex = Executor(reg, Ledger())
+ex.execute(run_id="t42", chain=[root, child], keys=KEYS, action="refund",
+           resource="customer:7", ctx={"customer:7": {"balance": 0.0}}, amount=25.0)
+ex.rollback("t42", ctx=ctx, keys=KEYS)  # compensates in reverse order
+```
+
+## Guarantees
+
+- **Monotonic narrowing** — actions, resources, scopes, amount, expiry,
+  and depth can only shrink at each delegation hop (`WidenedAuthority`).
+- **Offline verification** — a third party with the issuers' keys can
+  verify the whole chain without trusting who carried it.
+- **Revocation & expiry** — per-mandate, checked on every action.
+- **Irreversible hold** — `IRREVERSIBLE` actions refuse to run without
+  explicit `confirm=True`; the hold itself is receipted.
+- **Guarded compensation** — if the resource changed externally since
+  the action, compensation is skipped and escalated, never overwrites
+  someone else's write.
+- **Tamper-evident ledger** — hash-chained receipts; `Ledger.verify()`
+  detects any edit.
+
+## What this is not
+
+- Not a model guardrail. A mandate bounds *authority*, not *judgment*.
+- Not a full IAM system. No user management, no IdP.
+- Not asymmetric crypto yet. v0.1 signs with HMAC (symmetric demo keys).
+  The signing surface is one function; Ed25519/Biscuit caveats are the
+  planned v0.2 step. Do not use HMAC keys you cannot distribute safely.
+- Not a production multi-tenant store. Ledger is in-memory / JSONL.
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v   # 23 tests, stdlib only
+python3 -m mandate_chain                   # demo
+PYTHONPATH=. python3 examples/support_agent.py
+```
+
+## Research
+
+`RESEARCH.md` documents the pre-build sweep: ~1,000 GitHub search hits
+screened across 8 candidate wedges, the closest existing projects, and
+community evidence — including the honest verdict that fragments exist
+but no unified, framework-agnostic library does.
+
+## License
+
+MIT

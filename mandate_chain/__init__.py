@@ -1,0 +1,48 @@
+"""mandate-chain: intent-bound, attenuating delegation chains for AI agents.
+
+A mandate is a signed, short-lived grant from a principal to an agent.
+Delegation can only *narrow* authority (actions, resources, scopes, amount,
+expiry, depth). Every external action is gated on a verified chain, recorded
+in a hash-chained receipt ledger, and — when possible — compensated in
+reverse order on failure.
+
+Pure Python standard library. No dependencies.
+"""
+
+from .mandate import (
+    Mandate,
+    MandateError,
+    BadSignature,
+    BrokenChain,
+    DepthExceeded,
+    ExpiredMandate,
+    IntentMismatch,
+    RedelegationForbidden,
+    RevokedMandate,
+    WidenedAuthority,
+    delegate,
+    issue,
+    verify_chain,
+)
+from .ledger import Ledger, Receipt
+from .executor import (
+    ActionSpec,
+    CompensationError,
+    Executor,
+    Gate,
+    IrreversibleHold,
+    Reversibility,
+    Registry,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "Mandate", "MandateError", "BadSignature", "BrokenChain", "DepthExceeded",
+    "ExpiredMandate", "IntentMismatch", "RedelegationForbidden",
+    "RevokedMandate", "WidenedAuthority", "delegate", "issue", "verify_chain",
+    "Ledger", "Receipt",
+    "ActionSpec", "CompensationError", "Executor", "Gate", "IrreversibleHold", "Reversibility",
+    "Registry",
+]
