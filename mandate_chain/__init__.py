@@ -34,6 +34,13 @@ from .executor import (
     Reversibility,
     Registry,
 )
+from .discovery import (
+    ToolInfo,
+    discover_tools,
+    draft_mandate,
+    draft_to_issue_kwargs,
+)
+from .guard import Guard, guarded_tool
 
 __version__ = "0.1.0"
 
@@ -45,4 +52,6 @@ __all__ = [
     "Ledger", "Receipt",
     "ActionSpec", "CompensationError", "Executor", "Gate", "IrreversibleHold", "Reversibility",
     "Registry",
+    "ToolInfo", "discover_tools", "draft_mandate", "draft_to_issue_kwargs",
+    "Guard", "guarded_tool",
 ]

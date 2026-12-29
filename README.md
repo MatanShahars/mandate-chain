@@ -68,6 +68,36 @@ ex.execute(run_id="t42", chain=[root, child], keys=KEYS, action="refund",
 ex.rollback("t42", ctx=ctx, keys=KEYS)  # compensates in reverse order
 ```
 
+## Integrating with an existing agent
+
+An existing agent can adopt mandate-chain without rewriting its tools.
+First, discover what the agent can do and draft a mandate for human
+review — a draft grants nothing and is never signed:
+
+```python
+from mandate_chain import (
+    discover_tools, draft_mandate, draft_to_issue_kwargs, issue,
+    Guard, Registry, Ledger, ActionSpec, Reversibility,
+)
+
+tools = discover_tools([read_ticket, refund, send_email])  # dicts, callables, or objects
+draft = draft_mandate(tools, issuer="alice", subject="orchestrator",
+                      intent="resolve support ticket #42")
+# Human reviews and edits the draft (actions, resources, amount, TTL),
+# then issues the real mandate:
+root = issue(key=ALICE, **draft_to_issue_kwargs(draft))
+
+reg = Registry()
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        execute=..., compensate=...))
+guard = Guard(reg, Ledger(), KEYS, chain=[root])
+guard.call("refund", "customer:7", ctx, amount=25.0, run_id="t42")
+guard.rollback("t42", ctx)  # compensates in reverse order
+```
+
+`guarded_tool(spec, ...)` is the one-shot equivalent for a single
+registered action. See `examples/guard_demo.py` for a complete run.
+
 ## Guarantees
 
 - **Monotonic narrowing** — actions, resources, scopes, amount, expiry,
@@ -95,7 +125,7 @@ ex.rollback("t42", ctx=ctx, keys=KEYS)  # compensates in reverse order
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # 23 tests, stdlib only
+python3 -m unittest discover -s tests -v   # 50 tests, stdlib only
 python3 -m mandate_chain                   # demo
 PYTHONPATH=. python3 examples/support_agent.py
 ```
