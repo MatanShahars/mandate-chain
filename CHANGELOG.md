@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Runnable examples for async execution, durable revocation, and the MCP adapter: `examples/async_demo.py`, `examples/revocation_demo.py`, `examples/mcp_demo.py` (smoke-run only; no tests added)
 - Packaging: single source of version truth (`__version__` = 0.2.6, dynamic in `pyproject.toml`), SPDX MIT license expression, expanded classifiers, and GitHub project URLs
 - CLI verification subcommands: `verify-ledger <path>` re-checks a JSONL `Ledger` mirror's hash chain from disk (exit 0 with receipt count, or non-zero naming the failing receipt index); `verify-chain <path> --keys <keys.json>` verifies a JSON array of mandate dicts against issuer-keyed UTF-8 HMAC keys (exit 0 with the leaf subject, or non-zero with the error type); no-args/`demo` behavior unchanged, legacy `verify` stub removed
 - Durable revocation store (`SqliteRevocationStore`): `revoke` / `is_revoked` / `all()` persisted in SQLite (WAL/FULL, `BEGIN IMMEDIATE`, idempotent, permanent — no un-revoke); `Guard(..., revocation_store=...)` consults it fresh on every `call` / `call_async` as a union with per-call `revoked=`, so a mid-run revocation takes effect without threading `revoked=` through call sites; in-memory `RevocationSet` for tests/single-process use
