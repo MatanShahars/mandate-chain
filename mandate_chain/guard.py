@@ -7,7 +7,9 @@ no gate logic of its own:
 - :func:`guarded_tool` — one-shot wrapper around a single registered
   ``ActionSpec``.
 - :class:`Guard` — stateful holder of a registry, ledger, keys, and
-  chain, for agents that call several actions under one mandate.
+  chain, for agents that call several actions under one mandate
+  (``call``/``rollback`` and their async counterparts
+  ``call_async``/``rollback_async``).
 
 Irreversible actions are still held unless ``confirm=True``; denied
 actions raise the same ``IntentMismatch``/``MandateError`` as the
@@ -86,9 +88,36 @@ class Guard:
             now=now, revoked=() if revoked is None else revoked,
         )
 
+    async def call_async(self, action: str, resource: str, ctx: dict,
+                         amount=None, confirm: bool = False,
+                         run_id: str | None = None, chain=None, now=None,
+                         revoked=None):
+        """Async counterpart of :meth:`call`, via ``Executor.execute_async``.
+
+        Awaits async specs and calls sync specs directly (no thread hop);
+        gating, receipts, and journal recording match ``call``. Roll
+        back with :meth:`rollback_async`.
+        """
+        if chain is None:
+            chain = self.chain
+        if run_id is None:
+            run_id = secrets.token_hex(8)
+        self.last_run_id = run_id
+        return await self.executor.execute_async(
+            run_id=run_id, chain=chain, keys=self.keys, action=action,
+            resource=resource, ctx=ctx, amount=amount, confirm=confirm,
+            now=now, revoked=() if revoked is None else revoked,
+        )
+
     def rollback(self, run_id: str, ctx: dict, keys: dict | None = None) -> list[str]:
         """Compensate a run's completed steps, via the held executor."""
         return self.executor.rollback(
+            run_id, ctx=ctx, keys=self.keys if keys is None else keys)
+
+    async def rollback_async(self, run_id: str, ctx: dict,
+                             keys: dict | None = None) -> list[str]:
+        """Async counterpart of :meth:`rollback`, via ``Executor.rollback_async``."""
+        return await self.executor.rollback_async(
             run_id, ctx=ctx, keys=self.keys if keys is None else keys)
 
 

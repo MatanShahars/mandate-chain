@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Async execution: `Executor.execute_async` / `Executor.rollback_async` and `Guard.call_async` / `Guard.rollback_async` with identical gating, receipts, journal, and rollback semantics; `ActionSpec` accepts coroutine `execute`/`compensate` (detected via `inspect.iscoroutinefunction`, with an awaitable fallback), sync specs keep working unchanged in the sync path
 - `Guard(..., run_journal=SqliteRunJournal(path))` passes the journal through to its Executor, so Guard users get restart-safe rollback; omitted (default) behavior unchanged
 - Durable run journal (`SqliteRunJournal`): `Executor(..., run_journal=...)` persists completed steps in SQLite so rollback survives a process restart; in-memory default unchanged, compensation callables still come from the live `Registry`
 - README restructured as product documentation, feature-first (one section per feature with a runnable snippet, end-to-end scenarios, compact API reference); development plans removed from the public tree
