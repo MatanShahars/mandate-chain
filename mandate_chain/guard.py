@@ -25,6 +25,7 @@ from .executor import ActionSpec, Executor, Registry
 from .ledger import Ledger
 
 if TYPE_CHECKING:
+    from .revocation import RevocationSet, SqliteRevocationStore
     from .run_journal import SqliteRunJournal
 
 
@@ -58,18 +59,38 @@ class Guard:
     ``call`` returns the plain action result; when ``run_id`` is omitted
     it is generated and recorded on ``self.last_run_id`` for a later
     ``rollback``.
+
+    ``revocation_store`` (a ``SqliteRevocationStore`` or
+    ``RevocationSet``) is consulted fresh on every ``call`` /
+    ``call_async`` and merged as a union with the per-call ``revoked``
+    argument: store revocations are permanent, so passing
+    ``revoked=()`` cannot un-revoke them. The store is caller-owned —
+    ``Guard`` never closes it.
     """
 
     def __init__(self, registry: Registry | None = None,
                  ledger: Ledger | None = None, keys: dict | None = None,
-                 chain=None, run_journal: SqliteRunJournal | None = None):
+                 chain=None, run_journal: SqliteRunJournal | None = None,
+                 revocation_store: SqliteRevocationStore | RevocationSet | None = None):
         self.registry = registry if registry is not None else Registry()
         self.ledger = ledger if ledger is not None else Ledger()
         self.keys = dict(keys) if keys is not None else {}
         self.chain = chain
+        self.revocation_store = revocation_store
         self.executor = Executor(self.registry, self.ledger,
                                  run_journal=run_journal)
         self.last_run_id: str | None = None
+
+    def _effective_revoked(self, revoked) -> set[str]:
+        """Per-call ``revoked`` unioned with the store's revocations.
+
+        Additive only: the store is read fresh on each call, and a
+        per-call ``revoked=()``/``None`` never removes store entries.
+        """
+        effective = set() if revoked is None else set(revoked)
+        if self.revocation_store is not None:
+            effective |= set(self.revocation_store.all())
+        return effective
 
     def register(self, spec: ActionSpec) -> ActionSpec:
         return self.registry.register(spec)
@@ -85,7 +106,7 @@ class Guard:
         return self.executor.execute(
             run_id=run_id, chain=chain, keys=self.keys, action=action,
             resource=resource, ctx=ctx, amount=amount, confirm=confirm,
-            now=now, revoked=() if revoked is None else revoked,
+            now=now, revoked=self._effective_revoked(revoked),
         )
 
     async def call_async(self, action: str, resource: str, ctx: dict,
@@ -106,7 +127,7 @@ class Guard:
         return await self.executor.execute_async(
             run_id=run_id, chain=chain, keys=self.keys, action=action,
             resource=resource, ctx=ctx, amount=amount, confirm=confirm,
-            now=now, revoked=() if revoked is None else revoked,
+            now=now, revoked=self._effective_revoked(revoked),
         )
 
     def rollback(self, run_id: str, ctx: dict, keys: dict | None = None) -> list[str]:
