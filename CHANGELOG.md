@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Tool discovery (`discover_tools`, `ToolInfo`) normalizing dicts, callables, and name/description objects
+- Unsigned mandate drafting (`draft_mandate`, `draft_to_issue_kwargs`) for human review before `issue()`
+- Guard adapter (`Guard`, `guarded_tool`) over `Registry`/`Ledger`/`Executor` for existing agents
+- `examples/guard_demo.py` showing discovery, draft review, guarded execution, and rollback
+
 ## 0.1.0 — 2026-12-29
 
 Initial release.
