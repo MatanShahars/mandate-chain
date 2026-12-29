@@ -25,6 +25,7 @@ from .mandate import (
     verify_chain,
 )
 from .ledger import Ledger, Receipt
+from .sqlite_ledger import SqliteLedger
 from .executor import (
     ActionSpec,
     CompensationError,
@@ -49,7 +50,7 @@ __all__ = [
     "Mandate", "MandateError", "BadSignature", "BrokenChain", "DepthExceeded",
     "ExpiredMandate", "IntentMismatch", "RedelegationForbidden",
     "RevokedMandate", "WidenedAuthority", "delegate", "issue", "verify_chain",
-    "Ledger", "Receipt",
+    "Ledger", "Receipt", "SqliteLedger",
     "ActionSpec", "CompensationError", "Executor", "Gate", "IrreversibleHold", "Reversibility",
     "Registry",
     "ToolInfo", "discover_tools", "draft_mandate", "draft_to_issue_kwargs",

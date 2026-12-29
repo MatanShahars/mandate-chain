@@ -98,6 +98,32 @@ guard.rollback("t42", ctx)  # compensates in reverse order
 `guarded_tool(spec, ...)` is the one-shot equivalent for a single
 registered action. See `examples/guard_demo.py` for a complete run.
 
+## Durable ledger
+
+`SqliteLedger` is a drop-in replacement for `Ledger` backed by a SQLite
+file (stdlib `sqlite3` only). It has the same surface — `append(...)`,
+`verify()`, `for_run(run_id)`, `.receipts`, `.path` — and computes
+receipt hashes identically, so receipts migrate between backends. The
+chain survives restarts and verifies from disk alone:
+
+```python
+from mandate_chain import SqliteLedger
+
+led = SqliteLedger("ledger.db")
+led.append(run_id="t42", mandate_id="...", action="refund",
+           resource="customer:7", amount=25.0,
+           before_hash="...", after_hash="...", result="executed")
+led.close()
+
+reopened = SqliteLedger("ledger.db")  # seq and chain tip recovered
+assert reopened.verify()
+```
+
+`Executor` works unchanged with `SqliteLedger`. Note: durability covers
+receipt evidence, not live state — `Executor._runs` is in-memory, so a
+restart preserves what happened and whether it verifies, but rollback
+requires a live Executor. See `examples/sqlite_demo.py`.
+
 ## Guarantees
 
 - **Monotonic narrowing** — actions, resources, scopes, amount, expiry,
@@ -120,14 +146,17 @@ registered action. See `examples/guard_demo.py` for a complete run.
 - Not asymmetric crypto yet. v0.1 signs with HMAC (symmetric demo keys).
   The signing surface is one function; Ed25519/Biscuit caveats are the
   planned v0.2 step. Do not use HMAC keys you cannot distribute safely.
-- Not a production multi-tenant store. Ledger is in-memory / JSONL.
+- Not a production multi-tenant store. The default `Ledger` is
+  in-memory / JSONL; `SqliteLedger` adds durable, single-writer SQLite
+  persistence, but neither is a multi-tenant store.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # 50 tests, stdlib only
+python3 -m unittest discover -s tests -v   # 62 tests, stdlib only
 python3 -m mandate_chain                   # demo
 PYTHONPATH=. python3 examples/support_agent.py
+PYTHONPATH=. python3 examples/sqlite_demo.py
 ```
 
 ## Research
