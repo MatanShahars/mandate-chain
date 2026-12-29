@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import copy
 import enum
+import inspect
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 from .ledger import Ledger, state_hash
 from .mandate import IntentMismatch, MandateError, verify_chain
@@ -44,8 +46,15 @@ class CompensationError(MandateError):
 class ActionSpec:
     name: str
     reversibility: Reversibility
-    execute: Callable[[dict], object]           # (ctx) -> result
-    compensate: Optional[Callable[[dict, object], None]] = None  # (ctx, result)
+    # (ctx) -> result; may be a plain callable or an async def returning
+    # an awaitable. Async specs must be run via Executor.execute_async /
+    # rollback_async (the sync path calls them directly, un-awaited).
+    execute: Callable[[dict], object | Awaitable[object]]
+    # (ctx, result) -> None; may likewise be sync or async. The two
+    # callables may independently be sync or async, and steps in one
+    # run may mix sync and async specs.
+    compensate: Optional[
+        Callable[[dict, object], None | Awaitable[None]]] = None
 
     def __post_init__(self):
         if self.reversibility is not Reversibility.IRREVERSIBLE and not self.compensate:
@@ -86,6 +95,40 @@ class Gate:
         return leaf
 
 
+def _is_coroutine_function(fn) -> bool:
+    """True if ``fn`` is declared ``async def`` (per inspect)."""
+    return inspect.iscoroutinefunction(fn)
+
+
+async def _invoke_execute(spec: ActionSpec, ctx: dict):
+    """Run ``spec.execute``, awaiting it if it produces an awaitable.
+
+    Coroutine functions are detected via :func:`inspect.iscoroutinefunction`;
+    a callable that merely returns an awaitable (e.g. a
+    ``functools.partial`` of an async function, or a callable object with
+    an ``async __call__``) is caught by the :func:`inspect.isawaitable`
+    fallback. Plain sync callables are called directly — no thread hop —
+    so a blocking sync callable blocks the event loop; that remains the
+    caller's responsibility.
+    """
+    if _is_coroutine_function(spec.execute):
+        return await spec.execute(ctx)
+    result = spec.execute(ctx)
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+async def _invoke_compensate(spec: ActionSpec, ctx: dict, result):
+    """Compensate one step, awaiting async compensations (see _invoke_execute)."""
+    if _is_coroutine_function(spec.compensate):
+        await spec.compensate(ctx, result)
+        return
+    outcome = spec.compensate(ctx, result)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
 class Executor:
     def __init__(self, registry: Registry, ledger: Ledger,
                  run_journal: Optional["SqliteRunJournal"] = None):
@@ -101,6 +144,47 @@ class Executor:
         # run_id -> list of (spec, resource, before_value, after_value, result)
         self._runs: dict[str, list] = {}
 
+    # -- shared sync helpers (used identically by sync and async paths) --
+
+    def _append(self, *, run_id: str, mandate_id: str, action: str,
+                resource: str, amount: Optional[float], before, after,
+                result: str) -> None:
+        """Append one ledger receipt, hashing raw before/after values."""
+        self.ledger.append(run_id=run_id, mandate_id=mandate_id,
+                           action=action, resource=resource, amount=amount,
+                           before_hash=state_hash(before),
+                           after_hash=state_hash(after), result=result)
+
+    def _record_completed(self, run_id: str, spec: ActionSpec, resource: str,
+                          before, after, result) -> None:
+        """Record one successful step for rollback: journal or memory."""
+        if self.run_journal is not None:
+            self.run_journal.record(run_id, spec.name, resource,
+                                    before, after, result)
+        else:
+            self._runs.setdefault(run_id, []).append(
+                (spec, resource, before, after, result))
+
+    def _collect_done_steps(self, run_id: str) -> list:
+        """Resolve a run's completed steps, then drop them from storage.
+
+        Journal mode resolves every spec *before* dropping the journal,
+        so an unregistered action raises with the run still retryable
+        and no compensation run yet; in-memory mode pops first. Both
+        mirror the pop/drop-first semantics of the original rollback.
+        Returns ``[(spec, resource, before, after, result), ...]`` in
+        execution order.
+        """
+        if self.run_journal is not None:
+            done = []
+            for step in self.run_journal.steps(run_id):
+                spec = self.registry.get(step.action)
+                done.append((spec, step.resource, step.before_value,
+                             step.after_value, step.result))
+            self.run_journal.drop(run_id)
+            return done
+        return self._runs.pop(run_id, [])
+
     def execute(self, *, run_id: str, chain, keys, action: str, resource: str,
                 ctx: dict, amount: Optional[float] = None,
                 confirm: bool = False, now=None, revoked=()):
@@ -110,32 +194,68 @@ class Executor:
                               now=now, revoked=revoked)
         before = copy.deepcopy(ctx.get(resource))
         if spec.reversibility is Reversibility.IRREVERSIBLE and not confirm:
-            self.ledger.append(run_id=run_id, mandate_id=leaf.id, action=action,
-                               resource=resource, amount=amount,
-                               before_hash=state_hash(before),
-                               after_hash=state_hash(before), result="held")
+            self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                         resource=resource, amount=amount,
+                         before=before, after=before, result="held")
             raise IrreversibleHold(
                 f"{action!r} on {resource!r} is irreversible; re-run with confirm=True")
         try:
             result = spec.execute(ctx)
         except Exception:
-            self.ledger.append(run_id=run_id, mandate_id=leaf.id, action=action,
-                               resource=resource, amount=amount,
-                               before_hash=state_hash(before),
-                               after_hash=state_hash(ctx.get(resource)),
-                               result="failed")
+            self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                         resource=resource, amount=amount,
+                         before=before, after=ctx.get(resource),
+                         result="failed")
             # Unwind what this run already completed, in reverse.
             self.rollback(run_id, ctx=ctx, keys=keys)
             raise
         after = copy.deepcopy(ctx.get(resource))
-        self.ledger.append(run_id=run_id, mandate_id=leaf.id, action=action,
-                           resource=resource, amount=amount,
-                           before_hash=state_hash(before),
-                           after_hash=state_hash(after), result="executed")
-        if self.run_journal is not None:
-            self.run_journal.record(run_id, action, resource, before, after, result)
-        else:
-            self._runs.setdefault(run_id, []).append((spec, resource, before, after, result))
+        self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                     resource=resource, amount=amount,
+                     before=before, after=after, result="executed")
+        self._record_completed(run_id, spec, resource, before, after, result)
+        return result
+
+    async def execute_async(self, *, run_id: str, chain, keys, action: str,
+                            resource: str, ctx: dict,
+                            amount: Optional[float] = None,
+                            confirm: bool = False, now=None, revoked=()):
+        """Async counterpart of :meth:`execute`, with identical semantics.
+
+        Same gating, receipts, journal recording, and failed-step unwind
+        as ``execute``; coroutine ``execute`` callables are awaited and
+        sync ones are called directly (no thread hop — a blocking sync
+        callable blocks the event loop; that is the caller's
+        responsibility). ``asyncio.CancelledError`` is not caught, just
+        as ``KeyboardInterrupt`` is not caught by the sync path. Steps
+        executed here should be rolled back with :meth:`rollback_async`.
+        """
+        spec = self.registry.get(action)
+        leaf = Gate.authorize(chain, keys=keys, action=action,
+                              resource=resource, amount=amount,
+                              now=now, revoked=revoked)
+        before = copy.deepcopy(ctx.get(resource))
+        if spec.reversibility is Reversibility.IRREVERSIBLE and not confirm:
+            self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                         resource=resource, amount=amount,
+                         before=before, after=before, result="held")
+            raise IrreversibleHold(
+                f"{action!r} on {resource!r} is irreversible; re-run with confirm=True")
+        try:
+            result = await _invoke_execute(spec, ctx)
+        except Exception:
+            self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                         resource=resource, amount=amount,
+                         before=before, after=ctx.get(resource),
+                         result="failed")
+            # Unwind what this run already completed, in reverse.
+            await self.rollback_async(run_id, ctx=ctx, keys=keys)
+            raise
+        after = copy.deepcopy(ctx.get(resource))
+        self._append(run_id=run_id, mandate_id=leaf.id, action=action,
+                     resource=resource, amount=amount,
+                     before=before, after=after, result="executed")
+        self._record_completed(run_id, spec, resource, before, after, result)
         return result
 
     def rollback(self, run_id: str, *, ctx: dict, keys) -> list[str]:
@@ -145,51 +265,80 @@ class Executor:
         Steps whose resource changed externally are skipped and recorded
         as ``compensation-skipped`` (escalate, do not overwrite).
         """
-        if self.run_journal is not None:
-            # Resolve every spec before dropping the journal, so an
-            # unregistered action raises with the run still retryable
-            # and no compensation run yet; then drop, then compensate
-            # (mirroring the pop-first semantics of the in-memory path).
-            done = []
-            for step in self.run_journal.steps(run_id):
-                spec = self.registry.get(step.action)
-                done.append((spec, step.resource, step.before_value,
-                             step.after_value, step.result))
-            self.run_journal.drop(run_id)
-        else:
-            done = self._runs.pop(run_id, [])
+        done = self._collect_done_steps(run_id)
         compensated: list[str] = []
         failures: list[str] = []
         for spec, resource, before, after, result in reversed(done):
             if spec.compensate is None:
-                self.ledger.append(run_id=run_id, mandate_id="", action=spec.name,
-                                   resource=resource, amount=None,
-                                   before_hash=state_hash(after),
-                                   after_hash=state_hash(ctx.get(resource)),
-                                   result="compensation-skipped")
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-skipped")
                 continue
             if state_hash(ctx.get(resource)) != state_hash(after):
-                self.ledger.append(run_id=run_id, mandate_id="", action=spec.name,
-                                   resource=resource, amount=None,
-                                   before_hash=state_hash(after),
-                                   after_hash=state_hash(ctx.get(resource)),
-                                   result="compensation-skipped")
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-skipped")
                 continue
             try:
                 spec.compensate(ctx, result)
             except Exception as exc:  # noqa: BLE001 - record, keep unwinding
                 failures.append(f"{spec.name}: {exc}")
-                self.ledger.append(run_id=run_id, mandate_id="", action=spec.name,
-                                   resource=resource, amount=None,
-                                   before_hash=state_hash(after),
-                                   after_hash=state_hash(ctx.get(resource)),
-                                   result="compensation-failed")
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-failed")
                 continue
-            self.ledger.append(run_id=run_id, mandate_id="", action=spec.name,
-                               resource=resource, amount=None,
-                               before_hash=state_hash(after),
-                               after_hash=state_hash(ctx.get(resource)),
-                               result="compensated")
+            self._append(run_id=run_id, mandate_id="", action=spec.name,
+                         resource=resource, amount=None,
+                         before=after, after=ctx.get(resource),
+                         result="compensated")
+            compensated.append(spec.name)
+        if failures:
+            raise CompensationError("; ".join(failures))
+        return compensated
+
+    async def rollback_async(self, run_id: str, *, ctx: dict, keys) -> list[str]:
+        """Async counterpart of :meth:`rollback`, with identical semantics.
+
+        Compensates a run's completed steps in reverse order, awaiting
+        async ``compensate`` callables and calling sync ones directly
+        (no thread hop). External-change skips, failure accumulation,
+        and ``CompensationError`` behaviour match :meth:`rollback`.
+        Use this for runs executed via :meth:`execute_async` (and for
+        mixed runs); the sync :meth:`rollback` does not await async
+        compensations.
+        """
+        done = self._collect_done_steps(run_id)
+        compensated: list[str] = []
+        failures: list[str] = []
+        for spec, resource, before, after, result in reversed(done):
+            if spec.compensate is None:
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-skipped")
+                continue
+            if state_hash(ctx.get(resource)) != state_hash(after):
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-skipped")
+                continue
+            try:
+                await _invoke_compensate(spec, ctx, result)
+            except Exception as exc:  # noqa: BLE001 - record, keep unwinding
+                failures.append(f"{spec.name}: {exc}")
+                self._append(run_id=run_id, mandate_id="", action=spec.name,
+                             resource=resource, amount=None,
+                             before=after, after=ctx.get(resource),
+                             result="compensation-failed")
+                continue
+            self._append(run_id=run_id, mandate_id="", action=spec.name,
+                         resource=resource, amount=None,
+                         before=after, after=ctx.get(resource),
+                         result="compensated")
             compensated.append(spec.name)
         if failures:
             raise CompensationError("; ".join(failures))

@@ -294,6 +294,115 @@ guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root],
 tools. Wrapping them in a `Guard` makes every call pass through the
 mandate chain — a tool the human never approved simply does not run.
 
+### Async execution
+
+**What it is.** `Executor.execute_async` / `Executor.rollback_async`
+and `Guard.call_async` / `Guard.rollback_async` are async counterparts
+of the sync API, with identical gating, receipts, journal recording,
+irreversible hold, and reverse-order compensation. An `ActionSpec`'s
+`execute` / `compensate` may be `async def` — detected with
+`inspect.iscoroutinefunction`, with an `inspect.isawaitable` fallback
+for callables that merely return a coroutine — and the two may
+independently be sync or async, as may steps within one run.
+
+**What it enables.** Async agent frameworks and MCP clients run tools
+through the mandate gate without blocking the event loop or gluing
+`asyncio.to_thread` around every call. Sync specs still work unchanged
+in the sync path, and a run can mix sync and async steps.
+
+**How to use it.**
+
+```python
+import asyncio
+
+from mandate_chain import (
+    ActionSpec, Guard, IrreversibleHold, Ledger, Registry,
+    Reversibility, issue,
+)
+
+ALICE = b"alice-key"
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42",
+             actions=["read_ticket", "refund", "send_email"],
+             resources=["ticket:42", "customer:7", "inbox"],
+             scopes=["support"], max_amount=100.0, ttl=600)
+
+
+async def do_refund(c):
+    await asyncio.sleep(0)  # stand-in for an async provider call
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+async def undo_refund(c, amount):
+    await asyncio.sleep(0)
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+def do_read(c):
+    c["ticket:42"]["viewed"] = True
+    return c["ticket:42"]
+
+
+def undo_read(c, result):
+    c["ticket:42"].pop("viewed", None)
+
+
+async def do_send(c):
+    c["inbox"] = {"sent": True}
+    return True
+
+
+reg = Registry()
+reg.register(ActionSpec("read_ticket", Reversibility.REVERSIBLE,
+                        do_read, undo_read))
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+reg.register(ActionSpec("send_email", Reversibility.IRREVERSIBLE, do_send))
+guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root])
+ctx = {"ticket:42": {"status": "open"}, "customer:7": {"balance": 0.0}}
+
+
+async def main():
+    # Mixed sync and async steps in one run.
+    assert await guard.call_async("refund", "customer:7", ctx, amount=25.0,
+                                  run_id="async-1") == 25.0
+    await guard.call_async("read_ticket", "ticket:42", ctx, run_id="async-1")
+    assert ctx["customer:7"]["balance"] == 25.0
+
+    # The irreversible hold applies exactly as in the sync path.
+    try:
+        await guard.call_async("send_email", "inbox", ctx, run_id="async-2")
+        raise AssertionError("send_email should have been held")
+    except IrreversibleHold:
+        pass
+    assert "inbox" not in ctx
+
+    # Rollback awaits async compensations, in reverse order.
+    assert await guard.rollback_async("async-1", ctx) == [
+        "read_ticket", "refund"]
+    assert ctx["customer:7"]["balance"] == 0.0
+    assert "viewed" not in ctx["ticket:42"]
+    assert guard.ledger.verify()
+    print("async execution ok")
+
+
+asyncio.run(main())
+```
+
+Sync callables invoked from the async path are called directly — no
+`asyncio.to_thread` — so a blocking sync callable blocks the event
+loop, as do the synchronous ledger and run-journal writes. Keep
+blocking work in async specs, or wrap it yourself. Async specs must
+be run through the `*_async` methods; the sync path calls them
+un-awaited.
+
+**Scenario it solves.** An async agent framework's tools are coroutines
+hitting a payment or MCP provider. Instead of `to_thread` glue in every
+app, the tools register as `ActionSpec`s and `Guard.call_async` gates,
+receipts, and compensates them — a held irreversible action and a
+failed step unwind exactly as they do synchronously.
+
 ### Action gating, reversibility classes, and the irreversible hold
 
 **What it is.** `Gate.authorize()` checks one action against the
@@ -978,6 +1087,12 @@ unlisted action.
 - **Discovery and drafts grant nothing.** `discover_tools` and
   `draft_mandate` never sign or persist; a human must review and
   edit the draft before `issue()` creates a mandate.
+- **Async paths call sync code directly.** Sync `execute` /
+  `compensate` callables, `Gate.authorize`, and ledger / run-journal
+  writes block the event loop when used through `*_async`; no
+  `asyncio.to_thread` hop is added. Roll back async-executed runs
+  with `rollback_async` — the sync `rollback` does not await async
+  compensations.
 
 ## API reference
 
@@ -990,11 +1105,11 @@ All names below are exported from `mandate_chain`.
 | `verify_chain` | `verify_chain(chain, *, keys=None, verifiers=None, now=None, revoked=())` |
 | `Mandate` | frozen dataclass: `id, issuer, subject, intent, actions, resources, scopes, max_amount, expires_at, depth, max_depth, allow_redelegation, parent_id, signature` |
 | `Gate.authorize` | `authorize(chain, *, keys, action, resource, amount=None, now=None, revoked=())` |
-| `Executor` | `Executor(registry, ledger, run_journal=None)`; `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())`; `rollback(run_id, *, ctx, keys)` |
+| `Executor` | `Executor(registry, ledger, run_journal=None)`; `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())`; `rollback(run_id, *, ctx, keys)`; async counterparts `execute_async(...)` / `rollback_async(run_id, *, ctx, keys)` with identical signatures |
 | `Registry` | `register(spec)` / `get(name)` |
 | `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
 | `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
-| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)` |
+| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
 | `guarded_tool` | `guarded_tool(spec, *, chain, keys, resource, ctx, amount=None, confirm=False, now=None, revoked=(), executor=None, run_id=None)` |
 | `discover_tools` | `discover_tools(tools)` |
 | `draft_mandate` | `draft_mandate(tools, *, issuer, subject, intent, max_depth=1, allow_redelegation=False, ttl=3600, max_amount=None, scopes=())` |
