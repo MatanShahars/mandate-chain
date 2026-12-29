@@ -1,8 +1,10 @@
+import os
+import tempfile
 import unittest
 
 from mandate_chain import (
     ActionSpec, IntentMismatch, IrreversibleHold, Ledger, MandateError,
-    Registry, Reversibility, issue,
+    Registry, Reversibility, SqliteRunJournal, issue,
 )
 from mandate_chain.guard import Guard, guarded_tool
 
@@ -122,6 +124,80 @@ class GuardTests(unittest.TestCase):
         guard.call("refund", "customer:1", self.ctx, amount=25.0,
                    run_id="g9", chain=self.chain)
         self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
+
+
+class GuardRunJournalTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.journal_path = os.path.join(self._tmp.name, "journal.db")
+        self.chain = root_chain()
+        self.ctx = {"customer:1": {"balance": 0.0}, "ticket:1": {"status": "open"}}
+
+    def _open_journal(self):
+        journal = SqliteRunJournal(self.journal_path)
+        self.addCleanup(journal.close)
+        return journal
+
+    def _registry(self):
+        reg = Registry()
+        reg.register(make_refund_spec())
+        reg.register(make_send_spec())
+        return reg
+
+    def test_guard_run_journal_keyword_executes_and_persists_step(self):
+        journal = self._open_journal()
+        guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
+                      run_journal=journal)
+        self.assertIs(guard.executor.run_journal, journal)
+        result = guard.call("refund", "customer:1", self.ctx, amount=25.0,
+                            run_id="gj1")
+        self.assertEqual(result, 25.0)
+        self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
+        self.assertEqual(guard.executor._runs, {})
+        (step,) = journal.steps("gj1")
+        self.assertEqual((step.seq, step.action, step.resource),
+                         (0, "refund", "customer:1"))
+        self.assertEqual(step.before_value, {"balance": 0.0})
+        self.assertEqual(step.after_value, {"balance": 25.0})
+        self.assertEqual(step.result, 25.0)
+
+    def test_guard_run_journal_positional_trailing(self):
+        journal = self._open_journal()
+        guard = Guard(self._registry(), Ledger(), KEYS, self.chain, journal)
+        self.assertIs(guard.executor.run_journal, journal)
+        result = guard.call("refund", "customer:1", self.ctx, amount=25.0,
+                            run_id="gj2")
+        self.assertEqual(result, 25.0)
+        self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
+        self.assertEqual([s.action for s in journal.steps("gj2")], ["refund"])
+
+    def test_guard_run_journal_rollback_after_restart_with_new_guard(self):
+        journal = self._open_journal()
+        guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
+                      run_journal=journal)
+        guard.call("refund", "customer:1", self.ctx, amount=25.0,
+                   run_id="gj-restart")
+        self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
+        journal.close()
+
+        # Restart: fresh Registry (specs re-registered), fresh Ledger,
+        # reopened journal, new Guard over the same journal file.
+        reopened = self._open_journal()
+        new_guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain,
+                          run_journal=reopened)
+        self.assertEqual(new_guard.rollback("gj-restart", self.ctx), ["refund"])
+        self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
+        self.assertEqual(reopened.steps("gj-restart"), [])
+        self.assertTrue(new_guard.ledger.verify())
+
+    def test_guard_without_run_journal_defaults_to_none(self):
+        guard = Guard(self._registry(), Ledger(), KEYS, chain=self.chain)
+        self.assertIsNone(guard.executor.run_journal)
+        guard.call("refund", "customer:1", self.ctx, amount=25.0, run_id="gj3")
+        self.assertEqual(self.ctx["customer:1"]["balance"], 25.0)
+        self.assertEqual(guard.rollback("gj3", self.ctx), ["refund"])
+        self.assertEqual(self.ctx["customer:1"]["balance"], 0.0)
 
 
 if __name__ == "__main__":

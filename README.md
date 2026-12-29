@@ -275,6 +275,21 @@ assert "deleted" not in ctx
 print("guard adapter ok")
 ```
 
+Pass `run_journal=SqliteRunJournal(path)` to make rollback restart-safe
+through a `Guard`: the journal, rather than the in-memory executor
+state, holds the completed steps, so after a restart a new `Guard`
+over the same journal file can roll back a run executed by a previous
+instance. The journal stores only action names, so re-register the
+same specs in the new `Guard`'s registry first; the journal is
+caller-owned — `Guard` never closes it. Omitting `run_journal` keeps
+the in-memory default, unchanged. Pair it with `SqliteLedger` when
+receipt evidence must also survive the restart.
+
+```python
+guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root],
+              run_journal=SqliteRunJournal(path))
+```
+
 **Scenario it solves.** An agent framework already has working
 tools. Wrapping them in a `Guard` makes every call pass through the
 mandate chain — a tool the human never approved simply does not run.
@@ -979,7 +994,7 @@ All names below are exported from `mandate_chain`.
 | `Registry` | `register(spec)` / `get(name)` |
 | `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
 | `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
-| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)` |
+| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)` |
 | `guarded_tool` | `guarded_tool(spec, *, chain, keys, resource, ctx, amount=None, confirm=False, now=None, revoked=(), executor=None, run_id=None)` |
 | `discover_tools` | `discover_tools(tools)` |
 | `draft_mandate` | `draft_mandate(tools, *, issuer, subject, intent, max_depth=1, allow_redelegation=False, ttl=3600, max_amount=None, scopes=())` |

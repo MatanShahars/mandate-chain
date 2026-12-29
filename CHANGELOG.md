@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Guard(..., run_journal=SqliteRunJournal(path))` passes the journal through to its Executor, so Guard users get restart-safe rollback; omitted (default) behavior unchanged
 - Durable run journal (`SqliteRunJournal`): `Executor(..., run_journal=...)` persists completed steps in SQLite so rollback survives a process restart; in-memory default unchanged, compensation callables still come from the live `Registry`
 - README restructured as product documentation, feature-first (one section per feature with a runnable snippet, end-to-end scenarios, compact API reference); development plans removed from the public tree
 - README rewritten as the official project README: how it works, install, runnable Guard quickstart and Executor example, signing (HMAC and Ed25519), durable ledger, API reference, guarantees and limitations, and an examples index
