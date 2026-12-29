@@ -9,14 +9,14 @@ and one more level of depth. Authority therefore narrows monotonically
 along the chain. A verifier can check the whole chain offline, given the
 issuers' keys, without trusting the transport that carried it.
 
-Signatures in v0.1 are HMAC-SHA256 (symmetric demo keys). The signing
-surface is a single function (`_sign`); swap it for an asymmetric scheme
-(Ed25519 / Biscuit caveats) without changing the mandate model.
+Signatures in v0.1 are HMAC-SHA256 (symmetric demo keys) by default;
+asymmetric Ed25519 signing is available via the pluggable signer
+protocol in ``signing.py`` without changing the mandate model. The
+signing surface is ``signer.sign(_canonical(m))``; the legacy ``_sign``
+helper remains as a thin HMAC wrapper.
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import secrets
 import time
@@ -69,7 +69,11 @@ def _canonical(m: "Mandate") -> bytes:
 
 
 def _sign(m: "Mandate", key: bytes) -> str:
-    return hmac.new(key, _canonical(m), hashlib.sha256).hexdigest()
+    # Thin legacy wrapper over HmacSigner (imported lazily: signing.py
+    # imports MandateError from this module).
+    from .signing import HmacSigner
+
+    return HmacSigner(key).sign(_canonical(m))
 
 
 def _as_frozen(values: Optional[Iterable[str]]) -> FrozenSet[str]:
@@ -107,12 +111,20 @@ class Mandate:
         return cls(**d)
 
 
-def issue(*, key: bytes, issuer: str, subject: str, intent: str,
+def issue(*, key: Optional[bytes] = None, signer=None, issuer: str, subject: str, intent: str,
           actions: Iterable[str], resources: Iterable[str],
           scopes: Iterable[str] = (), max_amount: Optional[float] = None,
           expires_at: Optional[float] = None, ttl: float = 3600.0,
           max_depth: int = 1, allow_redelegation: bool = False) -> Mandate:
-    """Issue a root (depth 0) mandate."""
+    """Issue a root (depth 0) mandate.
+
+    Pass exactly one of ``key`` (legacy HMAC bytes) or ``signer`` (an
+    object with ``sign(canonical: bytes) -> str``, e.g. ``HmacSigner``
+    or ``Ed25519Signer``).
+    """
+    from .signing import _resolve_signer
+
+    signer = _resolve_signer(key=key, signer=signer)
     if not intent or not intent.strip():
         raise MandateError("intent must be non-empty")
     if not actions or not resources:
@@ -128,11 +140,11 @@ def issue(*, key: bytes, issuer: str, subject: str, intent: str,
         depth=0, max_depth=max_depth,
         allow_redelegation=allow_redelegation, parent_id=None,
     )
-    return _finalize(m, key)
+    return _finalize(m, signer)
 
 
-def _finalize(m: Mandate, key: bytes) -> Mandate:
-    return Mandate(**{**asdict(m), "signature": _sign(m, key)})
+def _finalize(m: Mandate, signer) -> Mandate:
+    return Mandate(**{**asdict(m), "signature": signer.sign(_canonical(m))})
 
 
 def _check_narrowing(parent: Mandate, *, actions, resources, scopes,
@@ -150,12 +162,18 @@ def _check_narrowing(parent: Mandate, *, actions, resources, scopes,
         raise WidenedAuthority("expiry extends beyond parent")
 
 
-def delegate(parent: Mandate, *, key: bytes, subject: str, intent: str,
+def delegate(parent: Mandate, *, key: Optional[bytes] = None, signer=None, subject: str, intent: str,
              actions: Iterable[str], resources: Iterable[str],
              scopes: Iterable[str] = (), max_amount: Optional[float] = None,
              expires_at: Optional[float] = None, ttl: float = 3600.0,
              allow_redelegation: Optional[bool] = None) -> Mandate:
-    """Delegate `parent`'s authority to `subject`, narrowed only."""
+    """Delegate `parent`'s authority to `subject`, narrowed only.
+
+    Pass exactly one of ``key`` (legacy HMAC bytes) or ``signer``.
+    """
+    from .signing import _resolve_signer
+
+    signer = _resolve_signer(key=key, signer=signer)
     if not intent or not intent.strip():
         raise MandateError("intent must be non-empty")
     if not actions or not resources:
@@ -179,17 +197,24 @@ def delegate(parent: Mandate, *, key: bytes, subject: str, intent: str,
         else parent.allow_redelegation,
         parent_id=parent.id,
     )
-    return _finalize(child, key)
+    return _finalize(child, signer)
 
 
-def verify_chain(chain: Iterable[Mandate], *, keys: dict[str, bytes],
+def verify_chain(chain: Iterable[Mandate], *, keys=None, verifiers=None,
                  now: Optional[float] = None,
                  revoked: Iterable[str] = ()) -> Mandate:
     """Verify a full chain offline. Returns the leaf mandate.
 
-    `keys` maps issuer name -> signing key. Raises a specific
-    `MandateError` subclass on the first problem found.
+    Pass exactly one of ``keys`` or ``verifiers``: an issuer name ->
+    verifier mapping. Values may be ``bytes`` (HMAC) or
+    ``Signer``/``Verifier`` objects. Raises a specific
+    ``MandateError`` subclass on the first problem found.
     """
+    if (keys is None) == (verifiers is None):
+        raise MandateError("exactly one of 'keys' or 'verifiers' is required")
+    from .signing import _normalize_verifier
+
+    verifiers = verifiers if verifiers is not None else keys
     chain = list(chain)
     if not chain:
         raise BrokenChain("empty chain")
@@ -203,10 +228,10 @@ def verify_chain(chain: Iterable[Mandate], *, keys: dict[str, bytes],
             raise ExpiredMandate(f"mandate {m.id} expired")
         if m.depth > m.max_depth:
             raise DepthExceeded(f"mandate {m.id} depth {m.depth} > max_depth")
-        key = keys.get(m.issuer)
-        if key is None:
+        entry = verifiers.get(m.issuer)
+        if entry is None:
             raise BadSignature(f"no key for issuer {m.issuer!r}")
-        if not hmac.compare_digest(m.signature, _sign(m, key)):
+        if not _normalize_verifier(entry).verify(_canonical(m), m.signature):
             raise BadSignature(f"bad signature on mandate {m.id}")
         if prev is None:
             if m.depth != 0 or m.parent_id is not None:
