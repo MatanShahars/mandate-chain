@@ -11,9 +11,10 @@ in a hash-chained receipt ledger, and compensated in reverse order
 when a run fails. Irreversible actions are held until a human confirms.
 
 Pure Python, standard library only by default. No runtime dependencies
-(Ed25519 signing is an optional extra, see [Signing](#signing)).
+(Ed25519 signing is an optional extra, see
+[HMAC and Ed25519 signing](#hmac-and-ed25519-signing)).
 
-## What it is
+## What was built
 
 `mandate-chain` is the authorization, evidence, and undo layer for
 agent delegation:
@@ -21,145 +22,695 @@ agent delegation:
 - **The mandate chain decides *whether* an action may run.** A signed
   mandate grants actions, resources, scopes, a maximum amount, an
   expiry, and a maximum delegation depth. Delegation can only narrow
-  each of these; widening raises `WidenedAuthority`.
+  each of these.
 - **The receipt ledger proves *what* ran.** Every executed, held,
-  failed, or compensated step appends a hash-chained receipt that
-  links to the previous receipt's hash, so editing history breaks
-  verification.
+  failed, or compensated step appends a hash-chained receipt, so
+  editing history breaks verification.
 - **The compensation registry undoes it.** Reversible and compensable
-  actions declare a corrective action up front. Rollback runs
-  compensations in reverse order of execution, and skips — rather
-  than overwriting — a resource that changed externally since the
-  action ran.
+  actions declare a corrective action up front, and rollback runs
+  compensations in reverse order — skipping, rather than overwriting,
+  a resource that changed externally.
 
-## Who it is for
+The rest of this document is organized by feature. Each feature states
+what it is, what it enables, how to use it, and the scenario it solves.
 
-- **Human principals** who want to grant an agent authority for one
-  task, with a cap on amount, actions, and how far the grant may be
-  delegated.
-- **Orchestrators and sub-agents** that delegate work and need a
-  guarantee that a sub-agent can never receive more authority than
-  its parent had.
-- **Existing agents** that already have tools. The `Guard` adapter
-  and tool discovery let you discover what an agent can do, draft a
-  mandate for human review, and guard tool calls — without rewriting
-  the tools.
+## Features
 
-## The problem
+### Signed mandate chains
 
-Agents routinely inherit their parent's full authority, and sub-agents
-inherit the parent's. A permission granted for one task silently
-becomes permission for everything the agent can reach, including
-irreversible actions such as sending messages or moving money. Once
-an external action runs, there is no reliable answer to "was this
-allowed?", "what exactly happened?", or "how do we undo it?".
+**What it is.** A mandate is a signed grant from a principal to an
+agent: issuer, subject, intent, allowed actions and resources, scopes,
+`max_amount`, expiry, and `max_depth`. `issue()` creates a signed root
+mandate; `delegate()` creates a signed child linked by `parent_id`;
+`verify_chain()` checks the whole chain and returns the leaf mandate.
 
-Approval prompts do not solve this: asking a human to confirm every
-step creates approval fatigue, while blanket permission removes the
-check entirely. What is missing is a grant that is *bound to an
-intent*, *attenuates at every delegation hop*, and is *checked
-offline* against signed evidence before any external action runs.
-That is what a mandate chain provides.
+**What it enables.** Any third party holding the issuers' keys can
+verify a chain offline — signatures, parent links, issuer/subject
+continuity, depth, expiry, revocation, and narrowing at every hop —
+without trusting who carried the chain. A mandate whose signature
+does not verify raises `BadSignature`.
 
-## How it works
+**How to use it.**
 
-```
-  Human principal
-       │  issue()                signed root mandate (depth 0)
-       ▼
-  Orchestrator ──delegate()──▶ Sub-agent      narrowing only, every hop
-       │                        (depth +1, max_depth unchanged)
-       ▼
-  verify_chain()               offline check: signatures, parent links,
-                               depth, expiry, revocation, narrowing
-       ▼
-  Gate.authorize()             leaf mandate only: action, resource,
-                               amount, expiry, revocation
-       ▼
-  Executor / Registry          ActionSpec declares reversibility;
-                               irreversible actions held until confirm=True
-       ▼
-  Ledger / SqliteLedger        hash-chained receipts (executed, held,
-                               failed, compensated, ...)
-       ▼
-  rollback()                   compensations in reverse order; a step
-                               whose resource changed externally is
-                               skipped and escalated, never overwritten
+```python
+from dataclasses import asdict
+
+from mandate_chain import BadSignature, Mandate, issue, verify_chain
+
+ALICE = b"alice-key"
+KEYS = {"alice": ALICE}
+
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["read", "refund"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600, max_depth=1)
+
+# Offline verification: no trust in whoever carried the mandate.
+assert verify_chain([root], keys=KEYS) is root
+
+# A mandate with a forged signature is rejected.
+tampered = Mandate(**{**asdict(root), "signature": "0" * 64})
+try:
+    verify_chain([tampered], keys=KEYS)
+    raise AssertionError("tampered mandate should not verify")
+except BadSignature:
+    pass
+print("signed mandate chain ok")
 ```
 
-### Mandate lifecycle
+**Scenario it solves.** An agent presents a mandate it claims a human
+issued. Instead of trusting the transport or the agent's word, the
+system verifies the signature chain itself — a mandate that was
+altered, forged, expired, or revoked is rejected before anything runs.
 
-1. A human issues a **root mandate** with `issue()`: issuer, subject,
-   intent, allowed actions and resources, scopes, `max_amount`,
-   expiry (`ttl` or an explicit `expires_at`), `max_depth`, and
-   whether redelegation is allowed. The root is signed.
-2. The subject may `delegate()` to a sub-agent. The child is signed
-   by the parent's subject and linked by `parent_id`. The child may
-   only narrow (see the table below); it is never broader than the
-   parent.
-3. Before any action runs, `verify_chain()` checks the whole chain
-   offline: every signature, parent links, issuer/subject continuity,
-   depth increments, `max_depth` consistency, expiry, revocation, and
-   narrowing at every hop. It returns the leaf mandate.
-4. `Gate.authorize()` checks one action against the **leaf** mandate
-   only: the action and resource must be listed, and the amount must
-   not exceed the leaf's `max_amount`. Anything else raises
-   `IntentMismatch`.
-5. `Executor.execute()` runs the registered `ActionSpec`, snapshots
-   the resource before and after, and appends a receipt. If the step
-   raises, the receipt records `failed` and the run's earlier steps
-   are unwound in reverse order before the error propagates.
-6. `rollback()` compensates a run's completed steps in reverse order.
-   A step is skipped (receipted as `compensation-skipped`) if the
-   resource no longer matches the recorded after-state — someone else
-   changed it, and compensation must not overwrite their write. A
-   compensation that raises is receipted as `compensation-failed`,
-   unwinding continues, and `CompensationError` is raised at the end.
+### Attenuating delegation
 
-### Narrowing rules
+**What it is.** Delegation narrows only. A child mandate's actions,
+resources, and scopes must be subsets of its parent's, its
+`max_amount` must not exceed the parent's (and must be bounded if the
+parent is), its expiry must not extend the parent's, its depth is
+exactly one more than the parent's, and `max_depth` never changes.
+Widening raises `WidenedAuthority`. The root may delegate once; hops
+from depth ≥ 1 require the parent to allow redelegation, and a child
+inherits the parent's flag when omitted.
 
-Every delegation hop must satisfy all of these, checked both by
-`delegate()` and again by `verify_chain()`:
+**What it enables.** A sub-agent can never receive more authority
+than its parent had — least privilege is enforced by the chain, not
+by convention. The same narrowing rules are checked both when a
+child is created and again when the chain is verified.
 
-| Field | Rule |
-|---|---|
-| `actions` | Child set ⊆ parent set |
-| `resources` | Child set ⊆ parent set |
-| `scopes` | Child set ⊆ parent set |
-| `max_amount` | Child ≤ parent; if the parent is bounded, the child must also be bounded |
-| `expires_at` | Child expiry ≤ parent expiry |
-| `depth` | Child depth = parent depth + 1; never beyond `max_depth` |
-| `max_depth` | Unchanged along the whole chain |
-| `allow_redelegation` | The root may delegate once. Hops from depth ≥ 1 require the parent to allow redelegation; a child inherits the parent's flag when omitted |
+**How to use it.**
 
-`intent`, `actions`, and `resources` must be non-empty at issue and
-delegate time. An unbounded root (`max_amount=None`) may be bounded
-by a child.
+```python
+from mandate_chain import WidenedAuthority, delegate, issue, verify_chain
 
-### Reversibility classes
+ALICE, ORCH = b"alice-key", b"orchestrator-key"
+KEYS = {"alice": ALICE, "orchestrator": ORCH}
 
-Each `ActionSpec` declares one, up front:
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve support ticket #42",
+             actions=["read", "refund", "send"],
+             resources=["ticket:42", "customer:7", "inbox"],
+             scopes=["support"], max_amount=100.0, ttl=600,
+             max_depth=2, allow_redelegation=True)
 
-- `Reversibility.REVERSIBLE` — a true inverse exists; compensation
-  restores the prior state. Requires a `compensate` callable.
-- `Reversibility.COMPENSABLE` — no inverse, but a corrective action
-  exists (refund, retraction, correction notice). Requires a
-  `compensate` callable.
-- `Reversibility.IRREVERSIBLE` — no compensation exists (email sent,
-  payment settled). Must not define `compensate`. Without
-  `confirm=True`, `Executor.execute()` does not run it: it appends a
-  `held` receipt and raises `IrreversibleHold`. Re-run with
-  `confirm=True` to proceed.
+# Narrowing only: no 'send', one customer, half the budget.
+child = delegate(root, key=ORCH, subject="support-agent",
+                 intent="refund customer 7", actions=["refund"],
+                 resources=["customer:7"], scopes=["support"],
+                 max_amount=50.0)
+assert child.actions == frozenset({"refund"})
+assert child.resources == frozenset({"customer:7"})
+assert child.max_amount == 50.0
+assert child.depth == 1 and child.max_depth == 2
+assert child.expires_at <= root.expires_at
+assert verify_chain([root, child], keys=KEYS) is child
 
-### Ledger
+# Widening is refused at delegation time.
+try:
+    delegate(root, key=ORCH, subject="support-agent",
+             intent="delete a ticket", actions=["delete"],
+             resources=["customer:7"], scopes=["support"], max_amount=10.0)
+    raise AssertionError("widened delegation should fail")
+except WidenedAuthority:
+    pass
+print("attenuating delegation ok")
+```
 
-`Ledger` is in-memory and optionally mirrors each receipt to a JSONL
-file (`Ledger(path=...)`); the mirror is write-only and is not
-reloaded on open. `SqliteLedger` is the durable alternative — see
-[Durable ledger](#durable-ledger). Both hash receipts identically:
-the canonical JSON of the receipt (excluding its own hash) is
-SHA-256 hashed, and each receipt's `prev_hash` is the previous
-receipt's hash. `verify()` re-checks sequence, linkage, and hashes.
+**Scenario it solves.** An orchestrator handles many tickets, but the
+sub-agent assigned to one ticket should only be able to refund that
+one customer, up to half the budget. The child mandate encodes
+exactly that — the sub-agent cannot ask for, or be granted, anything
+broader.
+
+### Tool discovery and unsigned drafts for human review
+
+**What it is.** `discover_tools()` normalizes heterogeneous tool
+descriptions — plain dicts, callables, or name/description objects —
+into `ToolInfo`s. `draft_mandate()` turns them into an unsigned
+proposal: every tool becomes a candidate action and a candidate
+resource `tool:<name>`. A draft has no signature, no id, and no
+expiry, and grants nothing. `draft_to_issue_kwargs()` converts an
+edited draft into `issue()` arguments.
+
+**What it enables.** A human reviews the exact actions, resources,
+amount, and TTL an agent would receive, edits the proposal (for
+example, replacing `tool:<name>` candidates with real resources), and
+only then does `issue()` create a signed mandate.
+
+**How to use it.**
+
+```python
+from mandate_chain import (
+    discover_tools, draft_mandate, draft_to_issue_kwargs, issue,
+)
+
+
+def read_ticket(ctx):
+    """Read support ticket #42."""
+    return ctx["ticket:42"]
+
+
+tools = discover_tools([
+    {"name": "refund", "description": "Refund a customer.",
+     "parameters": {"amount": "number"}},
+    read_ticket,
+])
+
+# Unsigned draft: a proposal for human review, nothing more.
+draft = draft_mandate(tools, issuer="alice", subject="orchestrator",
+                      intent="resolve support ticket #42",
+                      scopes=["support"])
+assert draft["status"] == "draft"
+assert not any(k in draft for k in ("signature", "id", "expires_at"))
+assert draft["actions"] == ["refund", "read_ticket"]
+assert draft["resources"] == ["tool:refund", "tool:read_ticket"]
+
+# Human review: replace tool: candidates with real resources, cap
+# the amount. Only then issue the real, signed mandate.
+draft["resources"] = ["customer:7", "ticket:42"]
+draft["max_amount"] = 100.0
+root = issue(key=b"alice-key", **draft_to_issue_kwargs(draft))
+assert root.signature
+assert root.actions == frozenset({"refund", "read_ticket"})
+print("discovery and draft ok")
+```
+
+**Scenario it solves.** An agent arrives with a bag of tools of
+unknown provenance. Discovery inventories what it can actually do,
+the draft shows a human the narrowest sensible grant, and the human
+trims it before anything is signed.
+
+### Guard adapter for existing agents
+
+**What it is.** `Guard` holds a registry, ledger, keys, and chain,
+and guards tool calls through `Executor` — adding no gate logic of
+its own. `guarded_tool()` is the one-shot equivalent for a single
+registered action. `Guard` is fail-closed: missing keys or a missing
+chain surface as `BadSignature` / `BrokenChain` at call time.
+
+**What it enables.** An existing agent adopts mandate gating and
+rollback without rewriting its tools: register each tool as an
+`ActionSpec`, then call `guard.call(...)` instead of the tool
+directly. Actions or resources outside the leaf mandate raise
+`IntentMismatch`.
+
+**How to use it.**
+
+```python
+from mandate_chain import (
+    ActionSpec, Guard, Ledger, MandateError, Registry, Reversibility,
+    issue,
+)
+
+ALICE = b"alice-key"
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42",
+             actions=["read_ticket", "refund"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600)
+
+
+def do_read(c):
+    c["ticket:42"]["viewed"] = True
+    return c["ticket:42"]
+
+
+def undo_read(c, result):
+    c["ticket:42"].pop("viewed", None)
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+reg = Registry()
+reg.register(ActionSpec("read_ticket", Reversibility.REVERSIBLE,
+                        do_read, undo_read))
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+# Registered locally but not in the mandate: must be denied.
+reg.register(ActionSpec("delete_ticket", Reversibility.COMPENSABLE,
+                        lambda c: c.__setitem__("deleted", True),
+                        lambda c, r: c.pop("deleted", None)))
+
+guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root])
+ctx = {"ticket:42": {"status": "open"}, "customer:7": {"balance": 0.0}}
+
+assert guard.call("refund", "customer:7", ctx, amount=25.0,
+                  run_id="g1") == 25.0
+assert ctx["customer:7"]["balance"] == 25.0
+
+try:
+    guard.call("delete_ticket", "ticket:42", ctx, run_id="g2")
+    raise AssertionError("unlisted action should be denied")
+except MandateError:
+    pass
+assert "deleted" not in ctx
+print("guard adapter ok")
+```
+
+**Scenario it solves.** An agent framework already has working
+tools. Wrapping them in a `Guard` makes every call pass through the
+mandate chain — a tool the human never approved simply does not run.
+
+### Action gating, reversibility classes, and the irreversible hold
+
+**What it is.** `Gate.authorize()` checks one action against the
+verified leaf mandate only: action and resource must be listed, and
+the amount must not exceed the leaf's `max_amount` (expiry and
+revocation are checked too). Each `ActionSpec` declares a
+reversibility class: `REVERSIBLE` (a true inverse; requires a
+`compensate` callable), `COMPENSABLE` (a corrective action exists;
+requires `compensate`), or `IRREVERSIBLE` (no compensation exists;
+must not define `compensate`). An irreversible action attempted
+without `confirm=True` is not run — a `held` receipt is appended and
+`IrreversibleHold` is raised.
+
+**What it enables.** Authorization is decided per action against the
+narrowest mandate, and irreversible effects require an explicit human
+confirmation, with the hold itself recorded as evidence.
+
+**How to use it.**
+
+```python
+from mandate_chain import (
+    ActionSpec, Executor, IntentMismatch, IrreversibleHold, Ledger,
+    Registry, Reversibility, issue,
+)
+
+ALICE = b"alice-key"
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42",
+             actions=["read_ticket", "refund", "send_email"],
+             resources=["ticket:42", "customer:7", "inbox"],
+             scopes=["support"], max_amount=100.0, ttl=600)
+
+
+def do_read(c):
+    c["ticket:42"]["viewed"] = True
+    return c["ticket:42"]
+
+
+def undo_read(c, result):
+    c["ticket:42"].pop("viewed", None)
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+def do_send(c):
+    c["inbox"] = {"sent": True}
+    return True
+
+
+reg = Registry()
+reg.register(ActionSpec("read_ticket", Reversibility.REVERSIBLE,
+                        do_read, undo_read))
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+reg.register(ActionSpec("send_email", Reversibility.IRREVERSIBLE, do_send))
+
+ex = Executor(reg, Ledger())
+ctx = {"ticket:42": {"status": "open"}, "customer:7": {"balance": 0.0}}
+keys = {"alice": ALICE}
+
+ex.execute(run_id="r1", chain=[root], keys=keys, action="read_ticket",
+           resource="ticket:42", ctx=ctx)
+
+# Amount above the leaf's cap is denied.
+try:
+    ex.execute(run_id="r1", chain=[root], keys=keys, action="refund",
+               resource="customer:7", ctx=ctx, amount=101.0)
+    raise AssertionError("over-cap refund should be denied")
+except IntentMismatch:
+    pass
+
+# Irreversible action is held without confirmation.
+try:
+    ex.execute(run_id="r2", chain=[root], keys=keys, action="send_email",
+               resource="inbox", ctx=ctx)
+    raise AssertionError("send_email should have been held")
+except IrreversibleHold:
+    pass
+assert "inbox" not in ctx
+assert ex.ledger.receipts[-1].result == "held"
+
+# With explicit confirmation it runs.
+ex.execute(run_id="r2", chain=[root], keys=keys, action="send_email",
+           resource="inbox", ctx=ctx, confirm=True)
+assert ctx["inbox"] == {"sent": True}
+assert ex.ledger.verify()
+print("gating and hold ok")
+```
+
+**Scenario it solves.** Sending an email or settling a payment
+cannot be undone. The gate holds the action until a human confirms,
+and both the hold and the confirmed execution are receipted — so the
+record shows the action was not accidental.
+
+### Hash-chained receipt ledger
+
+**What it is.** `Ledger` is an append-only, hash-chained receipt
+store. Each receipt records the run, mandate, action, resource,
+amount, and the state hashes before and after the step, plus
+`prev_hash` — the previous receipt's hash. The receipt's own hash is
+SHA-256 over its canonical JSON, and `verify()` re-checks sequence,
+linkage, and hashes. `Ledger(path=...)` optionally mirrors receipts
+to a JSONL file (write-only; it is not reloaded on open).
+
+**What it enables.** Tamper-evident evidence of what ran: editing
+any receipt, or removing one from the middle, breaks `verify()`.
+`for_run(run_id)` retrieves all receipts for one run.
+
+**How to use it.**
+
+```python
+from dataclasses import replace
+
+from mandate_chain import Ledger
+from mandate_chain.ledger import state_hash
+
+led = Ledger()
+r0 = led.append(run_id="demo-1", mandate_id="m1", action="refund",
+                resource="customer:7", amount=25.0,
+                before_hash=state_hash({"balance": 0.0}),
+                after_hash=state_hash({"balance": 25.0}),
+                result="executed")
+led.append(run_id="demo-1", mandate_id="", action="refund",
+           resource="customer:7", amount=None,
+           before_hash=state_hash({"balance": 25.0}),
+           after_hash=state_hash({"balance": 0.0}),
+           result="compensated")
+
+assert led.verify()
+assert [r.seq for r in led.receipts] == [0, 1]
+assert [r.result for r in led.for_run("demo-1")] == ["executed", "compensated"]
+
+# Editing history breaks verification.
+led.receipts[0] = replace(r0, after_hash=state_hash({"balance": 999.0}))
+assert not led.verify()
+print("hash-chained ledger ok")
+```
+
+**Scenario it solves.** After a run, an auditor asks what happened
+and whether the record was altered. The hash chain answers both: any
+edit or deletion invalidates the chain, and the receipts show each
+step's before/after state.
+
+### Durable SQLite ledger
+
+**What it is.** `SqliteLedger` is a drop-in replacement for `Ledger`
+backed by a SQLite file, using only the standard-library `sqlite3`.
+It has the same surface — `append(...)`, `verify()`, `for_run()`,
+`.receipts`, `.path` — plus `close()` and context-manager support,
+and computes receipt hashes identically, so receipts verify across
+backends. The chain state is recovered from the last row on open.
+
+**What it enables.** Receipt evidence survives process restarts and
+can be verified from disk alone; sequence and chain tip continue
+where they left off. `Executor` works unchanged with it. Durability
+covers receipt *evidence*, not live state — `Executor._runs` is
+in-memory, so rollback still requires the live `Executor` that ran
+the steps.
+
+**How to use it.**
+
+```python
+import os
+import tempfile
+
+from mandate_chain import SqliteLedger
+from mandate_chain.ledger import state_hash
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "ledger.db")
+
+    led = SqliteLedger(path)
+    led.append(run_id="demo-1", mandate_id="m1", action="refund",
+               resource="customer:7", amount=25.0,
+               before_hash=state_hash({"balance": 0.0}),
+               after_hash=state_hash({"balance": 25.0}),
+               result="executed")
+    led.append(run_id="demo-1", mandate_id="m1", action="send_email",
+               resource="inbox", amount=None,
+               before_hash=state_hash({}), after_hash=state_hash({}),
+               result="held")
+    assert led.verify()
+    assert [r.seq for r in led.receipts] == [0, 1]
+    led.close()
+
+    reopened = SqliteLedger(path)
+    assert reopened.verify()  # chain recovered from disk alone
+    assert [r.seq for r in reopened.receipts] == [0, 1]
+    assert [r.result for r in reopened.for_run("demo-1")] == ["executed", "held"]
+
+    r = reopened.append(run_id="demo-2", mandate_id="m1", action="read",
+                        resource="ticket:42", amount=None,
+                        before_hash=state_hash({"status": "open"}),
+                        after_hash=state_hash({"status": "open"}),
+                        result="executed")
+    assert r.seq == 2  # sequence continues after reopen
+    assert reopened.verify()
+    reopened.close()
+print("sqlite ledger ok")
+```
+
+**Scenario it solves.** A service restarts mid-incident. The ledger
+file alone proves which actions executed, which were held, and which
+were compensated — and new receipts continue the same hash chain.
+
+### Reverse-order guarded compensation
+
+**What it is.** `Executor.rollback()` compensates a run's completed
+steps in reverse order of execution, using each step's recorded
+before/after state. If a resource no longer matches the recorded
+after-state, compensation is skipped and receipted as
+`compensation-skipped` — the resource changed externally, and
+compensation must not overwrite someone else's write. A compensation
+that raises is receipted as `compensation-failed`, unwinding
+continues, and `CompensationError` is raised at the end. If a step
+raises during `execute()`, the run's earlier steps are unwound in
+reverse order before the error propagates.
+
+**What it enables.** Multi-step runs can be undone safely: effects
+are reversed in the order that restores prior state, and external
+changes are escalated instead of clobbered.
+
+**How to use it.**
+
+```python
+from mandate_chain import (
+    ActionSpec, Executor, Ledger, Registry, Reversibility, issue,
+)
+
+ALICE = b"alice-key"
+KEYS = {"alice": ALICE}
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42",
+             actions=["read_ticket", "refund"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600)
+
+
+def do_read(c):
+    c["ticket:42"]["viewed"] = True
+    return c["ticket:42"]
+
+
+def undo_read(c, result):
+    c["ticket:42"].pop("viewed", None)
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+reg = Registry()
+reg.register(ActionSpec("read_ticket", Reversibility.REVERSIBLE,
+                        do_read, undo_read))
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+ex = Executor(reg, Ledger())
+
+ctx = {"ticket:42": {"status": "open"}, "customer:7": {"balance": 0.0}}
+ex.execute(run_id="run-1", chain=[root], keys=KEYS, action="read_ticket",
+           resource="ticket:42", ctx=ctx)
+ex.execute(run_id="run-1", chain=[root], keys=KEYS, action="refund",
+           resource="customer:7", ctx=ctx, amount=25.0)
+
+# Compensated in reverse order of execution.
+assert ex.rollback("run-1", ctx=ctx, keys=KEYS) == ["refund", "read_ticket"]
+assert ctx["customer:7"]["balance"] == 0.0
+assert "viewed" not in ctx["ticket:42"]
+
+# If the resource changed externally, compensation is skipped.
+ex.execute(run_id="run-2", chain=[root], keys=KEYS, action="refund",
+           resource="customer:7", ctx=ctx, amount=25.0)
+ctx["customer:7"]["balance"] = 999.0  # someone else wrote it
+assert ex.rollback("run-2", ctx=ctx, keys=KEYS) == []
+assert ctx["customer:7"]["balance"] == 999.0
+assert ex.ledger.receipts[-1].result == "compensation-skipped"
+assert ex.ledger.verify()
+print("compensation ok")
+```
+
+**Scenario it solves.** A run reads a ticket, then refunds a customer,
+then fails. Rollback reverses the refund first, then the read. If a
+support agent meanwhile adjusted the balance by hand, the refund
+compensation is skipped and escalated — never overwriting their
+change.
+
+### HMAC and Ed25519 signing
+
+**What it is.** Signatures are pluggable; the mandate model does not
+change. `issue()` / `delegate()` accept exactly one of `key=` or
+`signer=`; `verify_chain()` accepts exactly one of `keys=` or
+`verifiers=`, whose values may be `bytes` (HMAC) or `Signer` /
+`Verifier` objects. The mapping key is authoritative; `public_id`
+on a signer is convenience metadata. `HmacSigner` is the stdlib-only
+default: HMAC-SHA256 with a shared key, byte-for-byte identical to
+the legacy `key=` behavior. `Ed25519Signer` / `Ed25519Verifier`
+provide asymmetric signing via the optional `cryptography` extra;
+a signer can also verify its own signatures, deriving the public key
+from the private key.
+
+**What it enables.** Demo and single-principal setups use HMAC with
+no extra dependencies. Multi-party setups use Ed25519: the issuer
+signs with a private key, and anyone holding the public key verifies
+— no shared secret to distribute. `Executor`, `Gate`, and `Guard`
+work unchanged with Ed25519 chains: they accept only `keys=`, so
+pass verifier objects inside that mapping.
+
+**How to use it — HMAC:**
+
+```python
+from mandate_chain import HmacSigner, delegate, issue, verify_chain
+
+ALICE, ORCH = b"alice-key", b"orchestrator-key"
+alice = HmacSigner(ALICE, public_id="alice")
+orch = HmacSigner(ORCH, public_id="orchestrator")
+
+root = issue(signer=alice, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["read", "refund"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600, max_depth=2,
+             allow_redelegation=True)
+child = delegate(root, signer=orch, subject="support-agent",
+                 intent="refund customer 7", actions=["refund"],
+                 resources=["customer:7"], scopes=["support"],
+                 max_amount=50.0)
+
+leaf = verify_chain([root, child],
+                    verifiers={"alice": alice, "orchestrator": orch})
+assert leaf is child
+
+# Equivalent: signer objects inside the legacy keys= mapping.
+# Bytes and signer objects may be mixed in one mapping.
+assert verify_chain([root, child],
+                    keys={"alice": ALICE, "orchestrator": orch}) is child
+print("hmac signer ok")
+```
+
+**How to use it — Ed25519** (requires `pip install -e '.[ed25519]'`; without the extra, constructing a signer raises `CryptographyUnavailable`):
+
+```python
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, NoEncryption, PrivateFormat, PublicFormat,
+)
+from mandate_chain import (
+    Ed25519Signer, Ed25519Verifier, delegate, issue, verify_chain,
+)
+
+
+def keypair_pems():
+    private = Ed25519PrivateKey.generate()
+    priv_pem = private.private_bytes(
+        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    pub_pem = private.public_key().public_bytes(
+        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    return priv_pem, pub_pem
+
+
+alice_priv, alice_pub = keypair_pems()
+orch_priv, orch_pub = keypair_pems()
+
+root = issue(signer=Ed25519Signer(alice_priv), issuer="alice",
+             subject="orchestrator", intent="resolve ticket #42",
+             actions=["read", "refund"],
+             resources=["ticket:42", "customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600, max_depth=2,
+             allow_redelegation=True)
+child = delegate(root, signer=Ed25519Signer(orch_priv),
+                 subject="support-agent", intent="refund customer 7",
+                 actions=["refund"], resources=["customer:7"],
+                 scopes=["support"], max_amount=50.0)
+
+leaf = verify_chain([root, child],
+                    verifiers={"alice": Ed25519Verifier(alice_pub),
+                               "orchestrator": Ed25519Verifier(orch_pub)})
+assert leaf is child
+assert Ed25519Signer(alice_priv).public_id == Ed25519Verifier(alice_pub).public_id
+print("ed25519 ok")
+```
+
+**Scenario it solves.** A human in one organization issues mandates
+that agents in another organization must verify. With Ed25519, only
+the public key needs to travel; the private signing key never leaves
+the issuer.
+
+## Scenarios
+
+### Support refund
+
+A support orchestrator discovers its tools and drafts a mandate for
+a ticket. The draft is unsigned and proposes `tool:<name>` resources;
+a human replaces them with `ticket:42`, `customer:7`, and `inbox`,
+caps the amount at 100, and issues the mandate. Under a `Guard`, the
+orchestrator reads the ticket and refunds 25.0. An attempt to send
+email is held as irreversible. If the run must be undone, rollback
+compensates the refund first, then the read, and the hash-chained
+ledger verifies. This is the flow in the [Quickstart](#quickstart).
+
+### Payment / settlement hold
+
+A settlement action is registered as `IRREVERSIBLE`, because a
+settled payment cannot be taken back. Before the action can run,
+`Gate` verifies the full chain offline and checks the leaf's amount
+cap. An unconfirmed attempt is held and receipted as `held` — the
+record shows the action was attempted but not performed. Only a
+human's explicit `confirm=True` lets it execute, and that execution
+is receipted too. The scenario uses the gating and hold features;
+no payment-specific integration is implied.
+
+### Multi-hop delegation
+
+A human issues a root mandate with `max_depth=3` to an orchestrator.
+The orchestrator delegates a narrower mandate to a support agent,
+which delegates a still narrower one to a billing agent — each hop
+dropping actions, resources, or amount. Both intermediate mandates
+must allow redelegation (required for hops from depth ≥ 1), and no
+hop may exceed `max_depth`. A billing agent that tries to act on a
+resource or amount outside its leaf mandate is denied by the gate.
+The chain verifies offline at every step, so each hop's narrowing is
+provable rather than trusted.
 
 ## Install
 
@@ -281,283 +832,9 @@ surface as `BadSignature` / `BrokenChain` at call time. See
 `examples/guard_demo.py` for the complete version, including a denied
 unlisted action.
 
-## Direct execution with Executor
+## Guarantees and Limitations
 
-`Executor` is the lower-level API under `Guard`. Issue a root,
-delegate a narrower child, verify the chain, execute, and roll back:
-
-```python
-from mandate_chain import (
-    ActionSpec, Executor, Ledger, Registry, Reversibility,
-    delegate, issue, verify_chain,
-)
-
-ALICE, ORCH = b"alice-key", b"orchestrator-key"
-KEYS = {"alice": ALICE, "orchestrator": ORCH}
-
-root = issue(key=ALICE, issuer="alice", subject="orchestrator",
-             intent="resolve ticket #42", actions=["read", "refund", "send"],
-             resources=["ticket:42", "customer:7"], scopes=["support"],
-             max_amount=100.0, ttl=600, max_depth=2,
-             allow_redelegation=True)
-
-# Narrowing only: no 'send', one customer, half the budget.
-child = delegate(root, key=ORCH, subject="support-agent",
-                 intent="refund customer 7", actions=["refund"],
-                 resources=["customer:7"], scopes=["support"],
-                 max_amount=50.0)
-
-leaf = verify_chain([root, child], keys=KEYS)  # offline, no trust in transport
-assert leaf is child
-
-
-def do_refund(c):
-    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
-    return 25.0
-
-
-def undo_refund(c, amount):
-    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
-
-
-ctx = {"customer:7": {"balance": 0.0}}
-reg = Registry()
-reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
-                        do_refund, undo_refund))
-ex = Executor(reg, Ledger())
-
-ex.execute(run_id="t42", chain=[root, child], keys=KEYS, action="refund",
-           resource="customer:7", ctx=ctx, amount=25.0)
-assert ctx["customer:7"]["balance"] == 25.0
-
-assert ex.rollback("t42", ctx=ctx, keys=KEYS) == ["refund"]
-assert ctx["customer:7"]["balance"] == 0.0
-assert ex.ledger.verify()
-print("executor ok")
-```
-
-`verify_chain()` returns the leaf mandate and raises a specific
-`MandateError` subclass (`BadSignature`, `BrokenChain`,
-`ExpiredMandate`, `RevokedMandate`, `WidenedAuthority`,
-`DepthExceeded`, `RedelegationForbidden`, `IntentMismatch`) on the
-first problem found. `Executor.rollback()` consumes the run's
-recorded state, so it must be called on the same live `Executor`
-that ran the steps; the `keys` argument is accepted for symmetry but
-rollback does not re-verify the chain.
-
-## Signing
-
-The default is HMAC-SHA256 with shared `key=` / `keys=` bytes, as in
-the examples above. Signatures are pluggable: the mandate model does
-not change — a mandate still carries an opaque `signature` string
-over canonical JSON. `issue()` / `delegate()` accept exactly one of
-`key=` or `signer=`; `verify_chain()` accepts exactly one of
-`keys=` or `verifiers=`, whose values may be `bytes` (HMAC) or
-`Signer` / `Verifier` objects. The mapping key is authoritative;
-`public_id` on a signer is convenience metadata.
-
-With `HmacSigner`:
-
-```python
-from mandate_chain import HmacSigner, delegate, issue, verify_chain
-
-ALICE, ORCH = b"alice-key", b"orchestrator-key"
-alice = HmacSigner(ALICE, public_id="alice")
-orch = HmacSigner(ORCH, public_id="orchestrator")
-
-root = issue(signer=alice, issuer="alice", subject="orchestrator",
-             intent="resolve ticket #42", actions=["read", "refund"],
-             resources=["ticket:42", "customer:7"], scopes=["support"],
-             max_amount=100.0, ttl=600, max_depth=2,
-             allow_redelegation=True)
-child = delegate(root, signer=orch, subject="support-agent",
-                 intent="refund customer 7", actions=["refund"],
-                 resources=["customer:7"], scopes=["support"],
-                 max_amount=50.0)
-
-leaf = verify_chain([root, child],
-                    verifiers={"alice": alice, "orchestrator": orch})
-assert leaf is child
-
-# Equivalent: signer objects inside the legacy keys= mapping.
-# Bytes and signer objects may be mixed in one mapping.
-assert verify_chain([root, child],
-                    keys={"alice": ALICE, "orchestrator": orch}) is child
-print("hmac signer ok")
-```
-
-For asymmetric signatures — an issuer signs, anyone holding the
-public key verifies — use Ed25519 via the optional `cryptography`
-extra. `Ed25519Signer` takes a private key in PEM form and
-`Ed25519Verifier` a public key in PEM form; a signer can also verify
-its own signatures, because it derives the public key from the
-private key:
-
-```python
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import (
-    Encoding, NoEncryption, PrivateFormat, PublicFormat,
-)
-from mandate_chain import (
-    Ed25519Signer, Ed25519Verifier, delegate, issue, verify_chain,
-)
-
-
-def keypair_pems():
-    private = Ed25519PrivateKey.generate()
-    priv_pem = private.private_bytes(
-        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-    pub_pem = private.public_key().public_bytes(
-        Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
-    return priv_pem, pub_pem
-
-
-alice_priv, alice_pub = keypair_pems()
-orch_priv, orch_pub = keypair_pems()
-
-root = issue(signer=Ed25519Signer(alice_priv), issuer="alice",
-             subject="orchestrator", intent="resolve ticket #42",
-             actions=["read", "refund"],
-             resources=["ticket:42", "customer:7"], scopes=["support"],
-             max_amount=100.0, ttl=600, max_depth=2,
-             allow_redelegation=True)
-child = delegate(root, signer=Ed25519Signer(orch_priv),
-                 subject="support-agent", intent="refund customer 7",
-                 actions=["refund"], resources=["customer:7"],
-                 scopes=["support"], max_amount=50.0)
-
-leaf = verify_chain([root, child],
-                    verifiers={"alice": Ed25519Verifier(alice_pub),
-                               "orchestrator": Ed25519Verifier(orch_pub)})
-assert leaf is child
-assert Ed25519Signer(alice_priv).public_id == Ed25519Verifier(alice_pub).public_id
-print("ed25519 ok")
-```
-
-Without the extra, constructing an Ed25519 signer or verifier raises
-`CryptographyUnavailable`. `Executor`, `Gate`, and `Guard` work
-unchanged with Ed25519 chains — they accept only `keys=`, so pass
-verifier (or signer) objects inside that mapping.
-
-## Durable ledger
-
-`SqliteLedger` is a drop-in replacement for `Ledger`, backed by a
-SQLite file using only the standard library `sqlite3`. It has the
-same surface — `append(...)`, `verify()`, `for_run(run_id)`,
-`.receipts`, `.path` — plus `close()` and context-manager support,
-and computes receipt hashes identically, so receipts verify across
-backends. The chain survives restarts and verifies from disk alone:
-
-```python
-import os
-import tempfile
-
-from mandate_chain import SqliteLedger
-from mandate_chain.ledger import state_hash
-
-with tempfile.TemporaryDirectory() as tmp:
-    path = os.path.join(tmp, "ledger.db")
-
-    led = SqliteLedger(path)
-    led.append(run_id="demo-1", mandate_id="m1", action="refund",
-               resource="customer:7", amount=25.0,
-               before_hash=state_hash({"balance": 0.0}),
-               after_hash=state_hash({"balance": 25.0}),
-               result="executed")
-    led.append(run_id="demo-1", mandate_id="m1", action="send_email",
-               resource="inbox", amount=None,
-               before_hash=state_hash({}), after_hash=state_hash({}),
-               result="held")
-    assert led.verify()
-    assert [r.seq for r in led.receipts] == [0, 1]
-    led.close()
-
-    reopened = SqliteLedger(path)
-    assert reopened.verify()  # chain recovered from disk alone
-    assert [r.seq for r in reopened.receipts] == [0, 1]
-    assert [r.result for r in reopened.for_run("demo-1")] == ["executed", "held"]
-
-    r = reopened.append(run_id="demo-2", mandate_id="m1", action="read",
-                        resource="ticket:42", amount=None,
-                        before_hash=state_hash({"status": "open"}),
-                        after_hash=state_hash({"status": "open"}),
-                        result="executed")
-    assert r.seq == 2  # sequence continues after reopen
-    assert reopened.verify()
-    reopened.close()
-print("sqlite ledger ok")
-```
-
-`Executor` works unchanged with `SqliteLedger` (it uses the same
-`append` surface). Note: durability covers receipt *evidence*, not
-live state — `Executor._runs` is in-memory, so a restart preserves
-what happened and whether it verifies, but rollback requires the
-live `Executor` that ran the steps. `SqliteLedger` is single-writer
-(one instance per thread/process); it is not a multi-tenant store.
-See `examples/sqlite_demo.py`.
-
-## API reference
-
-All names below are exported from `mandate_chain`. Signatures are
-shown exactly as defined.
-
-### Mandates
-
-| Name | Signature | Purpose |
-|---|---|---|
-| `issue` | `issue(*, key=None, signer=None, issuer, subject, intent, actions, resources, scopes=(), max_amount=None, expires_at=None, ttl=3600.0, max_depth=1, allow_redelegation=False)` | Issue a signed root mandate (depth 0). Exactly one of `key=` or `signer=`. |
-| `delegate` | `delegate(parent, *, key=None, signer=None, subject, intent, actions, resources, scopes=(), max_amount=None, expires_at=None, ttl=3600.0, allow_redelegation=None)` | Delegate `parent`'s authority, narrowed only. Exactly one of `key=` or `signer=`. |
-| `verify_chain` | `verify_chain(chain, *, keys=None, verifiers=None, now=None, revoked=())` | Verify a chain offline; returns the leaf `Mandate`. Exactly one of `keys=` or `verifiers=`; values are `bytes` or signer/verifier objects. |
-| `Mandate` | frozen dataclass: `id, issuer, subject, intent, actions, resources, scopes, max_amount, expires_at, depth, max_depth, allow_redelegation, parent_id, signature` | A signed mandate. `to_dict()` / `from_dict()` for serialization. |
-| Exceptions | `MandateError`, `BadSignature`, `BrokenChain`, `DepthExceeded`, `ExpiredMandate`, `IntentMismatch`, `RedelegationForbidden`, `RevokedMandate`, `WidenedAuthority` | Raised by issue/delegate/verify/gate on the first problem found. |
-
-### Execution and gating
-
-| Name | Signature | Purpose |
-|---|---|---|
-| `Gate.authorize` | `Gate.authorize(chain, *, keys, action, resource, amount=None, now=None, revoked=())` | Static. Authorize one action against the verified leaf; returns the leaf. |
-| `Executor` | `Executor(registry, ledger)` | Runs gated actions and rolls runs back. |
-| `Executor.execute` | `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())` | Gate, snapshot, run, receipt. Irreversible without `confirm=True` raises `IrreversibleHold` (receipted as `held`). |
-| `Executor.rollback` | `rollback(run_id, *, ctx, keys)` | Compensate a run's completed steps in reverse order; returns compensated action names. Raises `CompensationError` if any compensation fails. |
-| `Registry` | `register(spec)` / `get(name)` | Named collection of `ActionSpec`s. |
-| `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` | `execute(ctx) -> result`; `compensate(ctx, result)` required unless irreversible, forbidden if irreversible. |
-| `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` | Reversibility class declared per action. |
-| `IrreversibleHold`, `CompensationError` | — | Raised by `Executor` on an unconfirmed irreversible action / failed compensation. |
-
-### Guard adapter and discovery
-
-| Name | Signature | Purpose |
-|---|---|---|
-| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None)` | Stateful holder of registry, ledger, keys, and chain. |
-| `Guard.call` | `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)` | Guarded tool call; returns the plain action result. Omitting `run_id` records it on `last_run_id`. |
-| `Guard.rollback` | `rollback(run_id, ctx, keys=None)` | Roll back through the held executor. |
-| `guarded_tool` | `guarded_tool(spec, *, chain, keys, resource, ctx, amount=None, confirm=False, now=None, revoked=(), executor=None, run_id=None)` | One-shot guarded call for a single `ActionSpec`. |
-| `discover_tools` | `discover_tools(tools)` | Normalize dicts, callables, or name/description objects into `ToolInfo`s, in input order. |
-| `draft_mandate` | `draft_mandate(tools, *, issuer, subject, intent, max_depth=1, allow_redelegation=False, ttl=3600, max_amount=None, scopes=())` | Build an unsigned draft (no signature, id, or expiry) from discovered tools, for human review. |
-| `draft_to_issue_kwargs` | `draft_to_issue_kwargs(draft)` | Convert an edited draft to `issue()` arguments (minus `key`). |
-| `ToolInfo` | frozen dataclass: `name, description="", parameters={}, source="function"` | One normalized tool description. |
-
-### Ledgers
-
-| Name | Signature | Purpose |
-|---|---|---|
-| `Ledger` | `Ledger(path=None)` | In-memory hash-chained receipt ledger; `path` optionally mirrors receipts to a JSONL file. |
-| `Ledger.append` | `append(*, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result)` | Append a receipt; returns the `Receipt`. |
-| `Ledger.verify` / `for_run` | `verify()` / `for_run(run_id)` | Verify the hash chain; list receipts for one run. `.receipts` and `.path` are attributes. |
-| `SqliteLedger` | `SqliteLedger(path)` | Same surface as `Ledger`, backed by a SQLite file; plus `close()` and context-manager support. Durable across restarts. |
-| `Receipt` | frozen dataclass: `seq, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result, prev_hash, ts, hash` | One receipt; `result` is `executed`, `held`, `failed`, `compensated`, `compensation-skipped`, or `compensation-failed`. |
-
-### Signing
-
-| Name | Signature | Purpose |
-|---|---|---|
-| `HmacSigner` | `HmacSigner(key: bytes, *, public_id=None)` | HMAC-SHA256 signer/verifier. The stdlib-only default; identical to the legacy `key=` behavior. |
-| `Ed25519Signer` | `Ed25519Signer(private_pem, *, public_id=None)` | Asymmetric signer (and verifier for its own keys). Requires the `cryptography` extra. |
-| `Ed25519Verifier` | `Ed25519Verifier(public_pem, *, public_id=None)` | Asymmetric verifier. Requires the `cryptography` extra. |
-| `Signer` / `Verifier` | Protocols with `sign(canonical) -> str` / `verify(canonical, signature) -> bool` | Structural interfaces: any object with these methods can sign or verify mandates. |
-| `CryptographyUnavailable` | — | Raised when an Ed25519 signer/verifier is constructed without the `cryptography` extra installed. |
-
-## Guarantees
+### Guarantees
 
 - **Monotonic narrowing** — actions, resources, scopes, amount,
   expiry, and depth can only shrink at each delegation hop, checked
@@ -574,7 +851,7 @@ shown exactly as defined.
 - **Tamper-evident ledger** — hash-chained receipts; `verify()`
   detects any edit to a receipt or its linkage.
 
-## Limitations
+### Limitations
 
 - **HMAC is the stdlib-only default and uses symmetric keys** — any
   holder of a shared key can both sign and verify as that issuer.
@@ -596,36 +873,35 @@ shown exactly as defined.
   `draft_mandate` never sign or persist; a human must review and
   edit the draft before `issue()` creates a mandate.
 
-## Examples
+## API reference
 
-| Example | What it shows | Run |
-|---|---|---|
-| `examples/support_agent.py` | Root issue, narrowed delegation, guarded refund, rollback | `PYTHONPATH=. python3 examples/support_agent.py` |
-| `examples/guard_demo.py` | Discovery, unsigned draft, human edit, `Guard` run, denied action, irreversible hold, rollback | `PYTHONPATH=. python3 examples/guard_demo.py` |
-| `examples/sqlite_demo.py` | `SqliteLedger` append, close, reopen, verify from disk | `PYTHONPATH=. python3 examples/sqlite_demo.py` |
+All names below are exported from `mandate_chain`.
 
-`guard_demo.py` and `sqlite_demo.py` print `PASS`/`FAIL` per check
-and exit non-zero on failure. The CLI demo (`python3 -m mandate_chain`
-or `mandate-chain demo`) shows a full chain, refund, rollback, and
-irreversible hold in one run.
-
-## Development
-
-```bash
-python3 -m unittest discover -s tests -v   # 84 tests, stdlib only
-python3 -m mandate_chain                   # demo
-PYTHONPATH=. python3 examples/support_agent.py
-PYTHONPATH=. python3 examples/guard_demo.py
-PYTHONPATH=. python3 examples/sqlite_demo.py
-```
-
-Ed25519 tests skip automatically when the `cryptography` extra is
-not installed. Contributions follow a plan-then-build workflow:
-agree the change and its tests first, then implement. See
-`CONTRIBUTING.md` — keep the library dependency-free (Python
-standard library only), add tests first, and make guarantee changes
-(narrowing, verification, compensation) ship with a test that fails
-without the change. Requires Python ≥ 3.10.
+| Name | Signature |
+|---|---|
+| `issue` | `issue(*, key=None, signer=None, issuer, subject, intent, actions, resources, scopes=(), max_amount=None, expires_at=None, ttl=3600.0, max_depth=1, allow_redelegation=False)` |
+| `delegate` | `delegate(parent, *, key=None, signer=None, subject, intent, actions, resources, scopes=(), max_amount=None, expires_at=None, ttl=3600.0, allow_redelegation=None)` |
+| `verify_chain` | `verify_chain(chain, *, keys=None, verifiers=None, now=None, revoked=())` |
+| `Mandate` | frozen dataclass: `id, issuer, subject, intent, actions, resources, scopes, max_amount, expires_at, depth, max_depth, allow_redelegation, parent_id, signature` |
+| `Gate.authorize` | `authorize(chain, *, keys, action, resource, amount=None, now=None, revoked=())` |
+| `Executor` | `Executor(registry, ledger)`; `execute(*, run_id, chain, keys, action, resource, ctx, amount=None, confirm=False, now=None, revoked=())`; `rollback(run_id, *, ctx, keys)` |
+| `Registry` | `register(spec)` / `get(name)` |
+| `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
+| `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
+| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)` |
+| `guarded_tool` | `guarded_tool(spec, *, chain, keys, resource, ctx, amount=None, confirm=False, now=None, revoked=(), executor=None, run_id=None)` |
+| `discover_tools` | `discover_tools(tools)` |
+| `draft_mandate` | `draft_mandate(tools, *, issuer, subject, intent, max_depth=1, allow_redelegation=False, ttl=3600, max_amount=None, scopes=())` |
+| `draft_to_issue_kwargs` | `draft_to_issue_kwargs(draft)` |
+| `ToolInfo` | frozen dataclass: `name, description="", parameters={}, source="function"` |
+| `Ledger` | `Ledger(path=None)`; `append(*, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result)`; `verify()`; `for_run(run_id)`; `.receipts`, `.path` |
+| `SqliteLedger` | `SqliteLedger(path)` — same surface as `Ledger`, plus `close()` and context-manager support |
+| `Receipt` | frozen dataclass: `seq, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result, prev_hash, ts, hash` |
+| `HmacSigner` | `HmacSigner(key: bytes, *, public_id=None)` |
+| `Ed25519Signer` | `Ed25519Signer(private_pem, *, public_id=None)` |
+| `Ed25519Verifier` | `Ed25519Verifier(public_pem, *, public_id=None)` |
+| `Signer` / `Verifier` | Protocols: `sign(canonical) -> str` / `verify(canonical, signature) -> bool` |
+| Exceptions | `MandateError`, `BadSignature`, `BrokenChain`, `DepthExceeded`, `ExpiredMandate`, `IntentMismatch`, `RedelegationForbidden`, `RevokedMandate`, `WidenedAuthority`, `IrreversibleHold`, `CompensationError`, `CryptographyUnavailable` |
 
 ## License
 

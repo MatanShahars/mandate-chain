@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- README restructured as product documentation, feature-first (one section per feature with a runnable snippet, end-to-end scenarios, compact API reference); development plans removed from the public tree
 - README rewritten as the official project README: how it works, install, runnable Guard quickstart and Executor example, signing (HMAC and Ed25519), durable ledger, API reference, guarantees and limitations, and an examples index
 - Tool discovery (`discover_tools`, `ToolInfo`) normalizing dicts, callables, and name/description objects
 - Unsigned mandate drafting (`draft_mandate`, `draft_to_issue_kwargs`) for human review before `issue()`
