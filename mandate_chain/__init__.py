@@ -6,7 +6,8 @@ expiry, depth). Every external action is gated on a verified chain, recorded
 in a hash-chained receipt ledger, and — when possible — compensated in
 reverse order on failure.
 
-Pure Python standard library. No dependencies.
+Pure Python standard library by default. No dependencies; Ed25519
+signing is available via the optional ``cryptography`` extra.
 """
 
 from .mandate import (
@@ -42,6 +43,14 @@ from .discovery import (
     draft_to_issue_kwargs,
 )
 from .guard import Guard, guarded_tool
+from .signing import (
+    CryptographyUnavailable,
+    Ed25519Signer,
+    Ed25519Verifier,
+    HmacSigner,
+    Signer,
+    Verifier,
+)
 
 __version__ = "0.1.0"
 
@@ -55,4 +64,6 @@ __all__ = [
     "Registry",
     "ToolInfo", "discover_tools", "draft_mandate", "draft_to_issue_kwargs",
     "Guard", "guarded_tool",
+    "CryptographyUnavailable", "Ed25519Signer", "Ed25519Verifier",
+    "HmacSigner", "Signer", "Verifier",
 ]

@@ -7,7 +7,8 @@ narrower. Every external action is gated on a verified chain, recorded in
 a hash-chained receipt ledger, and compensated in reverse order when a
 run fails. Irreversible actions are held until a human confirms.
 
-Pure Python, standard library only. No dependencies.
+Pure Python, standard library only by default. No dependencies
+(Ed25519 signing is an optional extra, below).
 
 ## The problem
 
@@ -67,6 +68,39 @@ ex.execute(run_id="t42", chain=[root, child], keys=KEYS, action="refund",
            resource="customer:7", ctx={"customer:7": {"balance": 0.0}}, amount=25.0)
 ex.rollback("t42", ctx=ctx, keys=KEYS)  # compensates in reverse order
 ```
+
+## Signing
+
+The default is HMAC-SHA256 with shared `key=` / `keys=` bytes, as above.
+For asymmetric signatures — an issuer signs, anyone with the public key
+verifies — pass a signer object instead. The mandate model does not
+change: `issue()` / `delegate()` accept exactly one of `key=` or
+`signer=`, and `verify_chain()` accepts exactly one of `keys=` or
+`verifiers=`, whose values may be `bytes` (HMAC) or
+`Signer`/`Verifier` objects:
+
+```python
+from mandate_chain import HmacSigner, issue, verify_chain
+
+root = issue(signer=HmacSigner(ALICE, public_id="alice"), issuer="alice", …)
+leaf = verify_chain([root], verifiers={"alice": HmacSigner(ALICE)})
+# …or, equivalently: verify_chain([root], keys={"alice": HmacSigner(ALICE)})
+```
+
+Ed25519 is available with the optional extra (`pip install
+'mandate-chain[ed25519]'`); the default install stays stdlib-only:
+
+```python
+from mandate_chain import Ed25519Signer, Ed25519Verifier, issue, verify_chain
+
+root = issue(signer=Ed25519Signer(private_pem), issuer="alice", …)
+leaf = verify_chain([root], verifiers={"alice": Ed25519Verifier(public_pem)})
+```
+
+An `Ed25519Signer` can also verify its own signatures (it derives the
+public key from the private key). `Executor`, `Gate`, and `Guard`
+work unchanged with Ed25519 chains: pass verifier objects inside
+their existing `keys=` argument.
 
 ## Integrating with an existing agent
 
@@ -143,9 +177,9 @@ requires a live Executor. See `examples/sqlite_demo.py`.
 
 - Not a model guardrail. A mandate bounds *authority*, not *judgment*.
 - Not a full IAM system. No user management, no IdP.
-- Not asymmetric crypto yet. v0.1 signs with HMAC (symmetric demo keys).
-  The signing surface is one function; Ed25519/Biscuit caveats are the
-  planned v0.2 step. Do not use HMAC keys you cannot distribute safely.
+- HMAC is the stdlib-only default and uses symmetric demo keys — do not
+  use HMAC keys you cannot distribute safely. For asymmetric signing,
+  use Ed25519 via the optional `cryptography` extra (see Signing).
 - Not a production multi-tenant store. The default `Ledger` is
   in-memory / JSONL; `SqliteLedger` adds durable, single-writer SQLite
   persistence, but neither is a multi-tenant store.
@@ -153,7 +187,7 @@ requires a live Executor. See `examples/sqlite_demo.py`.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v   # 62 tests, stdlib only
+python3 -m unittest discover -s tests -v   # 84 tests, stdlib only (Ed25519 tests skip without the extra)
 python3 -m mandate_chain                   # demo
 PYTHONPATH=. python3 examples/support_agent.py
 PYTHONPATH=. python3 examples/sqlite_demo.py

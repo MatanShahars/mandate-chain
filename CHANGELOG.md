@@ -8,6 +8,7 @@
 - `examples/guard_demo.py` showing discovery, draft review, guarded execution, and rollback
 - Durable SQLite receipt ledger (`SqliteLedger`) with the same surface as `Ledger`, hash-chained, restart-safe, and verifiable from disk alone
 - `examples/sqlite_demo.py` showing append, close, reopen, and verify through `SqliteLedger`
+- Pluggable signer protocol (`Signer`/`Verifier`, `HmacSigner`, Ed25519 via the optional `cryptography` extra): `issue`/`delegate` accept `signer=`, `verify_chain` accepts `verifiers=` or signer objects inside `keys=`; legacy `key=`/`keys=` unchanged
 
 ## 0.1.0 — 2026-12-29
 

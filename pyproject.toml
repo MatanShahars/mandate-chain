@@ -17,6 +17,9 @@ classifiers = [
     "Topic :: Security",
 ]
 
+[project.optional-dependencies]
+ed25519 = ["cryptography>=42"]
+
 [project.scripts]
 mandate-chain = "mandate_chain.cli:main"
 
