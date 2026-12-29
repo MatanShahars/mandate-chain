@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CLI verification subcommands: `verify-ledger <path>` re-checks a JSONL `Ledger` mirror's hash chain from disk (exit 0 with receipt count, or non-zero naming the failing receipt index); `verify-chain <path> --keys <keys.json>` verifies a JSON array of mandate dicts against issuer-keyed UTF-8 HMAC keys (exit 0 with the leaf subject, or non-zero with the error type); no-args/`demo` behavior unchanged, legacy `verify` stub removed
 - Durable revocation store (`SqliteRevocationStore`): `revoke` / `is_revoked` / `all()` persisted in SQLite (WAL/FULL, `BEGIN IMMEDIATE`, idempotent, permanent — no un-revoke); `Guard(..., revocation_store=...)` consults it fresh on every `call` / `call_async` as a union with per-call `revoked=`, so a mid-run revocation takes effect without threading `revoked=` through call sites; in-memory `RevocationSet` for tests/single-process use
 - MCP adapter (`mcp_tools_to_discovery`, `McpGuard` / `McpGuard.call_async`, `mcp_draft_mandate`): stdlib-only translation of MCP `tools/list` into discovery and gated `tools/call` through `Guard` via a caller-supplied `resource_of`, with MCP-style `{"content": [...]}` results; no MCP SDK dependency
 - Async execution: `Executor.execute_async` / `Executor.rollback_async` and `Guard.call_async` / `Guard.rollback_async` with identical gating, receipts, journal, and rollback semantics; `ActionSpec` accepts coroutine `execute`/`compensate` (detected via `inspect.iscoroutinefunction`, with an awaitable fallback), sync specs keep working unchanged in the sync path
