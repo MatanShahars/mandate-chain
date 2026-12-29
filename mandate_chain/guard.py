@@ -17,9 +17,13 @@ executor. A ``Guard`` is fail-closed: missing keys or chain surface as
 from __future__ import annotations
 
 import secrets
+from typing import TYPE_CHECKING
 
 from .executor import ActionSpec, Executor, Registry
 from .ledger import Ledger
+
+if TYPE_CHECKING:
+    from .run_journal import SqliteRunJournal
 
 
 def guarded_tool(spec: ActionSpec, *, chain, keys, resource: str, ctx: dict,
@@ -56,12 +60,13 @@ class Guard:
 
     def __init__(self, registry: Registry | None = None,
                  ledger: Ledger | None = None, keys: dict | None = None,
-                 chain=None):
+                 chain=None, run_journal: SqliteRunJournal | None = None):
         self.registry = registry if registry is not None else Registry()
         self.ledger = ledger if ledger is not None else Ledger()
         self.keys = dict(keys) if keys is not None else {}
         self.chain = chain
-        self.executor = Executor(self.registry, self.ledger)
+        self.executor = Executor(self.registry, self.ledger,
+                                 run_journal=run_journal)
         self.last_run_id: str | None = None
 
     def register(self, spec: ActionSpec) -> ActionSpec:
