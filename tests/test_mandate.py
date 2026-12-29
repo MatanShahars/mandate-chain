@@ -3,8 +3,8 @@ import unittest
 
 from mandate_chain import (
     BadSignature, BrokenChain, DepthExceeded, ExpiredMandate, IntentMismatch,
-    MandateError, RedelegationForbidden, RevokedMandate, WidenedAuthority,
-    delegate, issue, verify_chain,
+    Mandate, MandateError, RedelegationForbidden, RevokedMandate,
+    WidenedAuthority, delegate, issue, verify_chain,
 )
 
 ALICE, ORCH, SUP = b"alice-key", b"orch-key", b"sup-key"
@@ -32,6 +32,25 @@ class MandateTests(unittest.TestCase):
     def test_valid_chain(self):
         r = root(); leaf = verify_chain([r, child(r)], keys=KEYS)
         self.assertEqual(leaf.depth, 1)
+
+    def test_to_dict_from_dict_round_trip(self):
+        import json
+
+        for mandate in (root(), child(root())):
+            restored = Mandate.from_dict(json.loads(json.dumps(mandate.to_dict())))
+            self.assertEqual(restored, mandate)
+            self.assertEqual(restored.signature, mandate.signature)
+            self.assertEqual(restored.parent_id, mandate.parent_id)
+            self.assertEqual(restored.max_amount, mandate.max_amount)
+            self.assertEqual(restored.expires_at, mandate.expires_at)
+            self.assertEqual(restored.depth, mandate.depth)
+            self.assertEqual(restored.actions, mandate.actions)
+            self.assertEqual(restored.resources, mandate.resources)
+            self.assertEqual(restored.scopes, mandate.scopes)
+        # from_dict must not re-sign or recompute: a tampered signature
+        # survives the round-trip verbatim.
+        tampered = Mandate.from_dict({**root().to_dict(), "signature": "0" * 64})
+        self.assertEqual(tampered.signature, "0" * 64)
 
     def test_widen_action(self):
         r = root()

@@ -1089,6 +1089,61 @@ that agents in another organization must verify. With Ed25519, only
 the public key needs to travel; the private signing key never leaves
 the issuer.
 
+### Command-line verification
+
+**What it is.** `python -m mandate_chain` (or the installed
+`mandate-chain` command) verifies artifacts from the shell, with no
+Python code to write. `verify-chain <chain.json> --keys <keys.json>`
+loads a JSON array of mandate objects and runs `verify_chain`;
+`verify-ledger <ledger.jsonl>` loads a JSONL ledger written by
+`Ledger(path=...)` and re-checks the hash chain. Running with no
+arguments (or `demo`) still runs the built-in demo.
+
+**What it enables.** An operator can audit a delegation chain or a
+run's evidence independently of the code that produced it. A good
+chain or ledger prints `OK` and exits 0; a tampered ledger exits
+non-zero and names the failing receipt index on stderr, and a bad
+chain exits non-zero with the error type (e.g. `BadSignature`) on
+stderr. Missing or malformed files also exit non-zero; usage errors
+exit 2. Keys are keyed by **issuer** name and given as raw UTF-8
+strings (the HMAC demo-key convention — no base64, no PEM/Ed25519
+keys on the command line).
+
+**How to use it.**
+
+```bash
+python3 - <<'PY'
+import json
+from mandate_chain import Ledger, delegate, issue
+
+ALICE, ORCH = b"alice-key", b"orch-key"
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket", actions=["read", "refund"],
+             resources=["ticket:1", "customer:1"], scopes=["support"],
+             max_amount=100.0, ttl=3600, max_depth=2, allow_redelegation=True)
+child = delegate(root, key=ORCH, subject="support-agent",
+                 intent="refund customer 1", actions=["refund"],
+                 resources=["customer:1"], scopes=["support"], max_amount=50.0)
+json.dump([m.to_dict() for m in (root, child)], open("chain.json", "w"))
+json.dump({"alice": "alice-key", "orchestrator": "orch-key"}, open("keys.json", "w"))
+
+ledger = Ledger(path="ledger.jsonl")
+ledger.append(run_id="r1", mandate_id=root.id, action="refund",
+              resource="customer:1", amount=25.0,
+              before_hash="0" * 64, after_hash="a" * 64, result="executed")
+PY
+python3 -m mandate_chain verify-chain chain.json --keys keys.json
+# chain OK: leaf support-agent (<id>)
+python3 -m mandate_chain verify-ledger ledger.jsonl
+# ledger OK: 1 receipts
+```
+
+**Scenario it solves.** An auditor receives a `chain.json` and the
+`ledger.jsonl` for a completed run. Two commands — no trust in the
+transport, no import of the agent's code — prove the delegation was
+signed and un-narrowed, and that the receipt history was not edited
+after the fact.
+
 ## Scenarios
 
 ### Support refund
