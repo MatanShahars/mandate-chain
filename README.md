@@ -294,6 +294,109 @@ guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root],
 tools. Wrapping them in a `Guard` makes every call pass through the
 mandate chain — a tool the human never approved simply does not run.
 
+### Durable revocation store
+
+**What it is.** `SqliteRevocationStore(path)` persists revoked
+mandate ids in a SQLite file, using only the standard-library
+`sqlite3`. `Guard(..., revocation_store=store)` consults it fresh on
+every `call` / `call_async` and merges its revocations as a union with
+any per-call `revoked=` argument. Revocations are permanent: there is
+no un-revoke, and a caller passing `revoked=()` cannot clear a store
+revocation. `RevocationSet` provides the same surface in process
+memory, for tests and single-process use. The store is caller-owned;
+`Guard` never closes it.
+
+**What it enables.** A mandate revoked mid-run stops working on the
+next call, without anyone remembering to thread a `revoked=` list
+through every call site. Revocations survive process restarts, so a
+new `Guard` over the same file enforces them immediately.
+
+**How to use it.**
+
+```python
+import os
+import tempfile
+
+from mandate_chain import (
+    ActionSpec, Guard, Ledger, Registry, RevocationSet, Reversibility,
+    RevokedMandate, SqliteRevocationStore, issue,
+)
+
+ALICE = b"alice-key"
+root = issue(key=ALICE, issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["refund"],
+             resources=["customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600)
+
+
+def do_refund(c):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] + 25.0, 2)
+    return 25.0
+
+
+def undo_refund(c, amount):
+    c["customer:7"]["balance"] = round(c["customer:7"]["balance"] - amount, 2)
+
+
+reg = Registry()
+reg.register(ActionSpec("refund", Reversibility.COMPENSABLE,
+                        do_refund, undo_refund))
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = SqliteRevocationStore(os.path.join(tmp, "revocations.db"))
+    guard = Guard(reg, Ledger(), {"alice": ALICE}, chain=[root],
+                  revocation_store=store)
+    ctx = {"customer:7": {"balance": 0.0}}
+
+    # Works while the mandate is live.
+    assert guard.call("refund", "customer:7", ctx, amount=25.0,
+                      run_id="r1") == 25.0
+
+    # Revoke mid-run: the next call is denied, with no per-call
+    # revoked= argument at all.
+    store.revoke(root.id, reason="compromised")
+    try:
+        guard.call("refund", "customer:7", ctx, amount=25.0, run_id="r2")
+        raise AssertionError("revoked mandate should be denied")
+    except RevokedMandate:
+        pass
+    assert ctx["customer:7"]["balance"] == 25.0
+    store.close()
+
+    # Revocations survive a restart: reopening the file enforces them.
+    reopened = SqliteRevocationStore(os.path.join(tmp, "revocations.db"))
+    assert reopened.is_revoked(root.id)
+    assert reopened.all() == {root.id}
+    reopened.close()
+
+print("durable revocation store ok")
+```
+
+`RevocationSet` is the in-memory equivalent for tests and
+single-process agents:
+
+```python
+from mandate_chain import RevocationSet, issue
+
+root = issue(key=b"alice-key", issuer="alice", subject="orchestrator",
+             intent="resolve ticket #42", actions=["refund"],
+             resources=["customer:7"], scopes=["support"],
+             max_amount=100.0, ttl=600)
+
+store = RevocationSet()
+store.revoke(root.id)  # idempotent; revocations are permanent
+assert store.is_revoked(root.id)
+assert store.all() == {root.id}
+print("revocation set ok")
+```
+
+**Scenario it solves.** An orchestrator revokes a sub-agent's mandate
+because a key leaked, while that sub-agent is mid-run. With a per-call
+`revoked=` list, every call site would have to learn about the
+revocation. With a durable store consulted by `Guard`, the very next
+call — in this process or after a restart — is denied with
+`RevokedMandate`, and nothing can un-revoke it by accident.
+
 ### MCP adapter
 
 **What it is.** A thin, stdlib-only adapter between MCP JSON shapes and
@@ -1207,7 +1310,7 @@ All names below are exported from `mandate_chain`.
 | `Registry` | `register(spec)` / `get(name)` |
 | `ActionSpec` | `ActionSpec(name, reversibility, execute, compensate=None)` |
 | `Reversibility` | `REVERSIBLE` / `COMPENSABLE` / `IRREVERSIBLE` |
-| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
+| `Guard` | `Guard(registry=None, ledger=None, keys=None, chain=None, run_journal=None, revocation_store=None)`; `call(action, resource, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
 | `McpGuard` | `McpGuard(guard, *, resource_of)`; `call(name, arguments=None, *, ctx, amount=None, confirm=False, run_id=None, chain=None, now=None, revoked=None)`; `rollback(run_id, ctx, keys=None)`; async counterparts `call_async(...)` / `rollback_async(run_id, ctx, keys=None)` |
 | `mcp_tools_to_discovery` | `mcp_tools_to_discovery(mcp_tools)` |
 | `mcp_draft_mandate` | `mcp_draft_mandate(mcp_tools, *, issuer, subject, intent, **draft_kwargs)` |
@@ -1220,6 +1323,8 @@ All names below are exported from `mandate_chain`.
 | `SqliteLedger` | `SqliteLedger(path)` — same surface as `Ledger`, plus `close()` and context-manager support |
 | `SqliteRunJournal` | `SqliteRunJournal(path)`; `record(run_id, action, resource, before, after, result)`; `steps(run_id)`; `drop(run_id)`; `close()` and context-manager support |
 | `RunStep` | frozen dataclass: `run_id, seq, action, resource, before_value, after_value, result` |
+| `SqliteRevocationStore` | `SqliteRevocationStore(path)`; `revoke(mandate_id, reason="")`; `is_revoked(mandate_id) -> bool`; `all() -> set[str]`; `close()` and context-manager support. Revocations are permanent (no un-revoke) |
+| `RevocationSet` | In-memory equivalent of `SqliteRevocationStore` with the same surface, for tests and single-process use |
 | `Receipt` | frozen dataclass: `seq, run_id, mandate_id, action, resource, amount, before_hash, after_hash, result, prev_hash, ts, hash` |
 | `HmacSigner` | `HmacSigner(key: bytes, *, public_id=None)` |
 | `Ed25519Signer` | `Ed25519Signer(private_pem, *, public_id=None)` |

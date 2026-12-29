@@ -26,6 +26,7 @@ from .mandate import (
     verify_chain,
 )
 from .ledger import Ledger, Receipt
+from .revocation import RevocationSet, SqliteRevocationStore
 from .run_journal import RunStep, SqliteRunJournal
 from .sqlite_ledger import SqliteLedger
 from .executor import (
@@ -62,6 +63,7 @@ __all__ = [
     "ExpiredMandate", "IntentMismatch", "RedelegationForbidden",
     "RevokedMandate", "WidenedAuthority", "delegate", "issue", "verify_chain",
     "Ledger", "Receipt", "SqliteLedger", "RunStep", "SqliteRunJournal",
+    "RevocationSet", "SqliteRevocationStore",
     "ActionSpec", "CompensationError", "Executor", "Gate", "IrreversibleHold", "Reversibility",
     "Registry",
     "ToolInfo", "discover_tools", "draft_mandate", "draft_to_issue_kwargs",
